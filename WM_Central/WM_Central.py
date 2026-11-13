@@ -3,6 +3,10 @@
 (Later a proper description)
 """
 
+from __future__ import annotations
+
+from collections.abc import Callable
+from math import exp
 import os
 from pathlib import Path
 from queue import Queue
@@ -13,8 +17,7 @@ import sys
 import threading
 import time
 from types import SimpleNamespace
-from typing import Callable, override
-from __future__ import annotations
+from typing import override
 
 from confluent_kafka import Consumer, Producer
 
@@ -247,7 +250,7 @@ def stamp() -> str:
     return time.strftime("%H:%M:%S")
 
 
-def tell(mtype: str, msg: str):
+def tell(mtype: str, msg: str | Exception):
     msgfmt = "[{}] CENTRAL: {}{}"
     print(
         msgfmt.format(stamp(), mtype, msg),
@@ -520,24 +523,31 @@ def run_kafka(
     ui_input: Queue[bytes],
     shutdown_event: threading.Event,
 ) -> None:
+    # TODO: make exclusive instructions for UI, messages and stuff
     class Expectation:
         def __init__(self, opcode: int, author: int):
             self.opcode: int = opcode
             self.author: int = author
+
+        @staticmethod
+        def from_bytes(raw: bytes) -> Expectation:
+            if len(raw) < 2:
+                return Expectation(NACK, 0)
+            return Expectation(raw[0], raw[1])
 
         @override
         def __eq__(self, value: object) -> bool:
             if isinstance(value, Expectation):
                 return self.opcode == value.opcode and self.author == value.author
             if isinstance(value, bytes):
-                if len(value) != 2:
+                if len(value) < 2:
                     return False
                 return self.opcode == value[0] and self.author == value[1]
             return False
 
         @override
         def __hash__(self) -> int:
-            return hash((self.opcode, self.author))
+            return hash(bytes([self.opcode, self.author]))
 
     class Action:
         def __init__(
@@ -546,16 +556,24 @@ def run_kafka(
             opcode: int,
             params: bytes,
             maker: Callable[[Action, bytes], tuple[str, bytes, bytes]],
-            # TODO: timeout_callback -> __del__ callback for when it was not valid to send something with a producer
+            timeout_call: Callable[[Action, bytes], tuple[str, bytes, bytes]]
+            | None = None,
         ):
             self.topic: str = topic
             self.opcode: int = opcode
             self.params: bytes = params
-            # build(Action, raw_inst) -> tuple[topic, msg, key]
             self.maker: Callable[[Action, bytes], tuple[str, bytes, bytes]] = maker
+            self.timeout_call: (
+                Callable[[Action, bytes], tuple[str, bytes, bytes] | None] | None
+            ) = timeout_call
 
-        def build(self, raw_invoker: bytes):
+        def do(self, raw_invoker: bytes):
             return self.maker(self, raw_invoker)
+
+        def timeout(self, raw_invoker: bytes) -> tuple[str, bytes, bytes] | None:
+            if self.timeout_call is None:
+                return None
+            return self.timeout_call(self, raw_invoker)
 
     class ActionChain:
         MAX_LIFETIME: float = 5.0
@@ -564,12 +582,18 @@ def run_kafka(
             self.timestamp: float = time.monotonic()
             self.actions: tuple[Action, ...] = actions
 
-        def are_valid(self) -> bool:
+        def is_valid(self) -> bool:
             return time.monotonic() - self.timestamp < ActionChain.MAX_LIFETIME
 
         def execute(self, raw_invoker: bytes) -> None:
+            if not self.is_valid():
+                for a in self.actions:
+                    v = a.timeout(raw_invoker)
+                    if v is None:
+                        continue
+                    producer.produce(*v)
             for a in self.actions:
-                producer.produce(*a.build(raw_invoker))
+                producer.produce(*a.do(raw_invoker))
             _ = producer.poll(0)
 
     topics = [T_WATERING_REQUESTS, T_WS_CHANNEL, T_OP_CHANNEL]
@@ -610,7 +634,7 @@ def run_kafka(
 
         return "".join(ans)
 
-    def handle_request_watering(raw: bytes):
+    def on_request_watering(raw: bytes):
         if len(raw) != 3:
             raise InsFmtError(raw, expected_bytes=3)
         op_id, ws_id = raw[1], raw[2]
@@ -656,13 +680,106 @@ def run_kafka(
                     T_OP_CONTROL,
                     ANS_WATERING,
                     bytes([op_id, ws_id]),
-                    handle_ans_watering,
+                    on_watering_answer,
+                    on_watering_timeout,
                 ),
             )
             tell(OK, fmt_op_log(op_id, ws_id, "resolviendo solicitud de riego..."))
 
-    def handle_publish_state(raw: bytes):
-        pass
+    def on_ws_publish_state(raw: bytes):
+        if len(raw) != 3:
+            raise InsFmtError(raw, expected_bytes=3)
+        if raw[2] not in WS_STATES:
+            raise InsFmtError(raw, f"unknown state of {raw[1]}")
+        ws_id, state = raw[1], raw[2]
+        with ws_lock:
+            if ws_id in stations:
+                stations[ws_id].state = state
+        tell(OK, f"(kafka) estación {ws_id} -> {WS_STATE_NAMES[state]}")
+        watchdog_queue.put(raw)
+        ui_out.put(raw)
+
+    def on_ws_iam(raw: bytes):
+        if len(raw) < 7:
+            raise InsFmtError(raw, expected_bytes=7)
+        if raw[4] != STX:
+            raise InsFmtError(
+                raw, "la declaración del nombre de la estación no empieza con STX"
+            )
+        name_end = raw.find(ETX, 5)
+        state = raw[-1]
+        if name_end == -1:
+            raise InsFmtError(
+                raw,
+                "el nombre de la estación no termina con la trama STX",
+                len(raw) + 1,
+            )
+        if state not in WS_STATES:
+            raise InsFmtError(raw, "estado de la estación desconocido")
+        ws_id = raw[1]
+        name = raw[5:name_end].decode(errors="replace")
+        with ws_lock:
+            stations[ws_id] = SimpleNamespace(
+                id=ws_id, x=raw[2], y=raw[3], name=name, state=state
+            )
+        watchdog_queue.put(raw)
+        ui_out.put(raw)
+
+    def on_ws_goodbye(raw: bytes):
+        if len(raw) != 2:
+            raise InsFmtError(raw, expected_bytes=2)
+        ws_id = raw[1]
+        with ws_lock:
+            if ws_id in stations:
+                stations[ws_id].state = DISCONNECTED
+            else:
+                raise InsFmtError(
+                    raw,
+                    f"la estación {ws_id} inexistente se ha intentado desconectar, ignorando...",
+                )
+        tell(OK, f"(kafka) la estación {ws_id} se ha desconectado")
+        state_ins = bytes([PUBLISH_STATE, ws_id, DISCONNECTED])
+        watchdog_queue.put(state_ins)
+        ui_out.put(state_ins)
+
+    def on_ws_waterinfo(raw: bytes):
+        if len(raw) != 4:
+            raise InsFmtError(raw, expected_bytes=4)
+        # TODO: if station was not watering, deny everything and correct the system
+        ui_out.put(raw)
+
+    def on_op_iam(raw: bytes):
+        if len(raw) < 7:
+            raise InsFmtError(raw, expected_bytes=7)
+        if raw[4] != STX:
+            raise InsFmtError(
+                raw,
+                "falta la trama STX en la declaración del nombre del operador",
+                expected_bytes=len(raw) + 1,
+            )
+        name_end = raw.find(ETX, 5)
+        if name_end == -1:
+            raise InsFmtError(
+                raw,
+                "falta la trama ETX en la declaración del nombre del operador",
+                expected_bytes=len(raw) + 1,
+            )
+        op_id = raw[1]
+        operators[op_id] = SimpleNamespace(
+            id=op_id,
+            x=raw[2],
+            y=raw[3],
+            name=raw[5:name_end].decode(errors="replace"),
+            cur_station=raw[-1],
+        )
+        watchdog_queue.put(raw)
+        ui_out.put(raw)
+
+    def on_op_goodbye(raw: bytes):
+        # TODO: add more checks to ensure correct behavior op exist? add conn state?
+        # TODO: add exclusive ui_instructions and render commands
+        tell(OK, f"(kafka) el operador {raw[1]} se ha desconectado")
+        ui_out.put(raw)
 
     consumer.subscribe(topics)
     tell(OK, f"(kafka) escuchando en {topics}@{kafka}")
@@ -683,78 +800,39 @@ def run_kafka(
 
             topic = msg.topic()
             opcode = raw[0]
-            if len(raw) > 1 and raw[0:2] in pending:
-                handle_pending(raw)
-            if topic == T_WATERING_REQUESTS:
-                if opcode == REQ_WATERING:
-                    handle_request_watering(raw)
-            elif topic == T_WS_CHANNEL:
-                if opcode == PUBLISH_STATE and len(raw) == 3 and raw[2] in WS_STATES:
-                    handle_publish_state(raw)
-                    # [PUBLISH_STATE, ws_id, state]
-                    ws_id, state = raw[1], raw[2]
-                    with ws_lock:
-                        if ws_id in stations:
-                            stations[ws_id].state = state
-                    tell(OK, f"(kafka) estación {ws_id} -> {WS_STATE_NAMES[state]}")
-                    watchdog_queue.put(raw)
-                    ui_out.put(raw)
-                elif opcode == WS_I_AM and len(raw) >= 7 and raw[4] == STX:
-                    # [WS_I_AM, ws_id, x, y, STX, name..., ETX, state]
-                    name_end = raw.find(ETX, 5)
-                    state = raw[-1]
-                    if name_end == -1 or state not in WS_STATES:
-                        tell(ERROR, f"(kafka) WS_I_AM malformado: {raw!r}")
-                        continue
-                    ws_id = raw[1]
-                    name = raw[5:name_end].decode(errors="replace")
-                    with ws_lock:
-                        stations[ws_id] = SimpleNamespace(
-                            id=ws_id, x=raw[2], y=raw[3], name=name, state=state
+            try:
+                if (e := Expectation.from_bytes(raw)) in pending:
+                    pending[e].execute(raw)
+                    # TODO: send ui_notification or acquire ui_out
+                    continue
+                if topic == T_WATERING_REQUESTS:
+                    if opcode == REQ_WATERING:
+                        on_request_watering(raw)
+                elif topic == T_WS_CHANNEL:
+                    if opcode == PUBLISH_STATE:
+                        on_ws_publish_state(raw)
+                    elif opcode == WS_I_AM:
+                        on_ws_iam(raw)
+                    elif opcode == WS_GOODBYE:
+                        on_ws_goodbye(raw)
+                    elif opcode == WS_WATERINFO and len(raw) == 4:
+                        on_ws_waterinfo(raw)
+                    else:
+                        raise InsFmtError(
+                            raw, f"instrucción desconocida en el topic {topic}: {raw!r}"
                         )
-                    watchdog_queue.put(raw)
-                    ui_out.put(raw)
-                elif opcode == WS_GOODBYE and len(raw) == 2:
-                    # [WS_GOODBYE, ws_id]
-                    ws_id = raw[1]
-                    with ws_lock:
-                        if ws_id in stations:
-                            stations[ws_id].state = DISCONNECTED
-                    tell(OK, f"(kafka) la estación {ws_id} se ha desconectado")
-                    state_ins = bytes([PUBLISH_STATE, ws_id, DISCONNECTED])
-                    watchdog_queue.put(state_ins)
-                    ui_out.put(state_ins)
-                elif opcode == WS_WATERINFO and len(raw) == 4:
-                    # [WS_WATERINFO, ws_id, liters_per_minute, accum]
-                    ui_out.put(raw)
-                else:
-                    tell(ERROR, f"(kafka) {topic}: instrucción inválida {raw!r}")
 
-            elif topic == T_OP_CHANNEL:
-                if opcode == OP_I_AM and len(raw) >= 7 and raw[4] == STX:
-                    # [OP_I_AM, op_id, x, y, STX, name..., ETX, cur_station]
-                    name_end = raw.find(ETX, 5)
-                    if name_end == -1:
-                        tell(ERROR, f"(kafka) OP_I_AM malformado: {raw!r}")
-                        continue
-                    op_id = raw[1]
-                    operators[op_id] = SimpleNamespace(
-                        id=op_id,
-                        x=raw[2],
-                        y=raw[3],
-                        name=raw[5:name_end].decode(errors="replace"),
-                        cur_station=raw[-1],
-                    )
-                    watchdog_queue.put(raw)
-                    ui_out.put(raw)
-                elif opcode == OP_GOODBYE and len(raw) == 2:
-                    # [OP_GOODBYE, op_id]
-                    tell(OK, f"(kafka) el operador {raw[1]} se ha desconectado")
-                    ui_out.put(raw)
-                else:
-                    tell(ERROR, f"(kafka) {topic}: instrucción inválida {raw!r}")
-            _ = producer.poll(0)
-            ui_out.put(raw)
+                elif topic == T_OP_CHANNEL:
+                    if opcode == OP_I_AM:
+                        on_op_iam(raw)
+                    elif opcode == OP_GOODBYE and len(raw) == 2:
+                        on_op_goodbye(raw)
+                    else:
+                        tell(ERROR, f"(kafka) {topic}: instrucción inválida {raw!r}")
+                # TODO: add better control over ui_out
+                _ = producer.poll(0)
+            except InsFmtError as fmterr:
+                tell(ERROR, fmterr)
 
     except (KeyboardInterrupt, SystemExit):
         pass
