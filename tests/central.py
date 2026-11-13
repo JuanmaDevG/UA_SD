@@ -34,7 +34,7 @@ from WM_Central import (
     EXIT,
     WS_I_AM,
     OP_I_AM,
-    WS_PUBLISH_STATE,
+    PUBLISH_STATE,
     watchdog,
 )
 
@@ -489,7 +489,9 @@ class TestWatchdog(unittest.TestCase):
         self.q.put(bytes([FLUSH_DB]))
         time.sleep(0.3)
 
-    def query(self, sql: str, params: tuple[int | str, ...] = ()) -> list[tuple[int | str, ...]]:
+    def query(
+        self, sql: str, params: tuple[int | str, ...] = ()
+    ) -> list[tuple[int | str, ...]]:
         self.db = sqlite3.connect(self.db_path)
         try:
             return self.db.execute(sql, params).fetchall()
@@ -575,13 +577,13 @@ class TestWatchdog(unittest.TestCase):
 
     def test_10_publish_state_updates_station(self):
         self.q.put(self.ws(WS_REGISTER, 2, 0, 0, "Oeste", AVAILABLE))
-        self.q.put(bytes([WS_PUBLISH_STATE, 2, LEAK]))
+        self.q.put(bytes([PUBLISH_STATE, 2, LEAK]))
         self.flush()
         self.assertTrue(self.thread.is_alive())
         self.assertEqual(self.station(2), (2, 0, 0, "Oeste", LEAK))
 
     def test_11_publish_state_unknown_station_does_not_crash(self):
-        self.q.put(bytes([WS_PUBLISH_STATE, 50, LEAK]))
+        self.q.put(bytes([PUBLISH_STATE, 50, LEAK]))
         self.flush()
         self.assertTrue(self.thread.is_alive())
         self.assertIsNone(self.station(50))
@@ -606,8 +608,8 @@ class TestWatchdog(unittest.TestCase):
             bytes([WS_REGISTER, 1, 2, 3, STX, 65, ETX, 0xEE]),  # bad state
             bytes([WS_REGISTER, 1, 2, 3, STX, 0xFF, ETX, AVAILABLE]),  # bad utf-8
             bytes([WS_LOGIN]),
-            bytes([WS_PUBLISH_STATE, 1]),
-            bytes([WS_PUBLISH_STATE, 1, 0xEE]),
+            bytes([PUBLISH_STATE, 1]),
+            bytes([PUBLISH_STATE, 1, 0xEE]),
         ):
             self.q.put(ins)
         time.sleep(0.3)

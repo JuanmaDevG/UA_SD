@@ -634,6 +634,12 @@ def run_kafka(
 
         return "".join(ans)
 
+    def on_reqwater_answer(ac: Action, raw: bytes) -> tuple[str, bytes, bytes]:
+        return ("", b"", b"")
+
+    def on_reqwater_timeout(ac: Action, raw: bytes) -> tuple[str, bytes, bytes]:
+        return ("", b"", b"")
+
     def on_request_watering(raw: bytes):
         if len(raw) != 3:
             raise InsFmtError(raw, expected_bytes=3)
@@ -680,8 +686,8 @@ def run_kafka(
                     T_OP_CONTROL,
                     ANS_WATERING,
                     bytes([op_id, ws_id]),
-                    on_watering_answer,
-                    on_watering_timeout,
+                    on_reqwater_answer,
+                    on_reqwater_timeout,
                 ),
             )
             tell(OK, fmt_op_log(op_id, ws_id, "resolviendo solicitud de riego..."))
