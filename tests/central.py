@@ -104,7 +104,7 @@ class TestDBIntegrity(unittest.TestCase):
     def check_data(self, db: sqlite3.Connection):
         db.row_factory = sqlite3.Row
         rows: list[sqlite3.Row] = db.execute(
-            "SELECT id, name FROM operators"
+            "SELECT id, name FROM operators ORDER BY id"
         ).fetchall()
         self.assertEqual(len(rows), 4)
         for i, fo in enumerate(FIELD_OPERATORS):
@@ -115,9 +115,9 @@ class TestDBIntegrity(unittest.TestCase):
     @override
     @classmethod
     def tearDownClass(cls) -> None:
-        os.remove(str(LOG_DIR / "wm.db"))
-        shutil.rmtree(DOCKER_VOLUME)
-        shutil.rmtree(ENV_LOG_DIR)
+        (LOG_DIR / "wm.db").unlink(missing_ok=True)
+        shutil.rmtree(DOCKER_VOLUME, ignore_errors=True)
+        shutil.rmtree(ENV_LOG_DIR, ignore_errors=True)
 
 
 class TestEntities(unittest.TestCase):
