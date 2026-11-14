@@ -7,7 +7,6 @@ import ast
 from difflib import get_close_matches
 from importlib import import_module
 
-from tests import central
 
 TEST_DIR = Path(__file__).parent / "tests"
 
@@ -31,10 +30,33 @@ def class_names(directory):
     ]
 
 
-def run_similar_tests(directory, query):
-    names = class_names(directory)
+def test_cases(directory) -> dict[str, type[unittest.TestCase]]:
+    """Every TestCase class defined in the test modules, by name"""
+    root = Path(directory).resolve()
+    cases = {}
+    for py in root.rglob("*.py"):
+        if py.name == "__init__.py":
+            continue
+        tree = ast.parse(py.read_text())
+        names = [n.name for n in tree.body if isinstance(n, ast.ClassDef)]
+        if not names:
+            continue
+        module = import_module(".".join(py.with_suffix("").relative_to(root.parent).parts))
+        for name in names:
+            cls = getattr(module, name)
+            if isinstance(cls, type) and issubclass(cls, unittest.TestCase):
+                cases[name] = cls
+    return cases
 
-    matches = get_close_matches(query, names, n=len(names), cutoff=0.4)
+
+def run_similar_tests(directory, query):
+    cases = test_cases(directory)
+
+    # An exact name runs only that test case
+    if query in cases:
+        matches = [query]
+    else:
+        matches = get_close_matches(query, cases, n=len(cases), cutoff=0.4)
     if not matches:
         print(f"No classes similar to {query!r}. <run_tests -h> for help")
         return
@@ -42,10 +64,7 @@ def run_similar_tests(directory, query):
     loader = unittest.TestLoader()
     suite = unittest.TestSuite()
     for name in matches:
-        cls = getattr(central, name, None)
-        if cls is None or not issubclass(cls, unittest.TestCase):
-            continue
-        suite.addTests(loader.loadTestsFromTestCase(cls))
+        suite.addTests(loader.loadTestsFromTestCase(cases[name]))
 
     unittest.TextTestRunner(verbosity=2, buffer=True, failfast=True).run(suite)
 

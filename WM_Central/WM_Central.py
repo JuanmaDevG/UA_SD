@@ -5,21 +5,20 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
 import os
-from pathlib import Path
-from queue import Empty, Queue
-from random import randint
 import socket
 import sqlite3
 import sys
 import threading
 import time
+from collections.abc import Callable
+from pathlib import Path
+from queue import Empty, Queue
+from random import randint
 from types import SimpleNamespace
 from typing import override
 
 from confluent_kafka import Consumer, Producer
-
 
 USAGE_MSG = """
 Usage:
@@ -113,7 +112,7 @@ OP_GOODBYE = 0x11  # [op_id]
 WS_PING = 0x12  # [ws_id] heartbeat, answered with PUBLISH_STATE (or any message)
 WS_LS = 0x13  # [] roll call: every station must answer with WS_I_AM
 WS_LOGOUT_PLEASE = 0x14  # [ws_id] the station was rejected and must log out
-WATERING_ASSIGN = 0x15  # [ws_id, op_id]
+WATERING_ASSIGN = 0x15  # [ws_id, op_id] (to the watchdog: op_id is now at ws_id)
 ASK_BUSY = 0x16  # [ws_id] the station must republish its state (PUBLISH_STATE)
 
 # station -> central instructions (topic T_WS_CHANNEL)
@@ -235,6 +234,11 @@ def decompress_instruction(i: bytes) -> SimpleNamespace:
             raise InsFmtError(i, "debe tener 3 bytes (opcode, op_id, ws_id)")
         return SimpleNamespace(op_id=i[1], ws_id=i[2])
 
+    def ws_op_fmt(i: bytes) -> SimpleNamespace:
+        if len(i) != 3:
+            raise InsFmtError(i, "debe tener 3 bytes (opcode, ws_id, op_id)")
+        return SimpleNamespace(ws_id=i[1], op_id=i[2])
+
     def ack_nack_fmt(i: bytes) -> SimpleNamespace:
         res: SimpleNamespace
         if len(i) != 4:
@@ -265,6 +269,7 @@ def decompress_instruction(i: bytes) -> SimpleNamespace:
         WS_I_AM: entity_fmt,
         OP_I_AM: entity_fmt,
         PUBLISH_STATE: state_publish_fmt,
+        WATERING_ASSIGN: ws_op_fmt,
     }
     if i[0] not in inst_v:
         if len(i) == 1:
@@ -588,6 +593,15 @@ def watchdog(q: Queue[bytes], shutdown_event: threading.Event) -> None:
                             WARNING,
                             f"(watchdog) new operator {ns.id}: {ns.name} ({ns.x},{ns.y})",
                         )
+                elif ins[0] == WATERING_ASSIGN:
+                    cur = db.execute(
+                        "UPDATE operators SET cur_station = ? WHERE id = ?",
+                        (ns.ws_id, ns.op_id),
+                    )
+                    if cur.rowcount == 0:
+                        tell(ERROR, f"(watchdog) the operator {ns.op_id} does not exist")
+                    else:
+                        tell(OK, f"(watchdog) operator {ns.op_id} at station {ns.ws_id}")
                 elif ins[0] == OP_GOODBYE:
                     cur = db.execute(
                         "UPDATE operators SET cur_station = ? WHERE id = ?",
@@ -718,9 +732,21 @@ def run_kafka(
     def seen(kind: str, entity_id: int) -> None:
         last_seen[(kind, entity_id)] = time.monotonic()
 
+    def set_cur_station(op_id: int, ws_id: int) -> None:
+        operators[op_id].cur_station = ws_id
+        watchdog_queue.put(bytes([WATERING_ASSIGN, ws_id, op_id]))
+
+    def release_operators(ws_id: int) -> None:
+        """The station stopped watering: its operators are free again"""
+        for op in operators.values():
+            if op.cur_station == ws_id:
+                set_cur_station(op.id, NO_STATION)
+                tell(OK, f"(kafka) el operador {op.id} ha terminado en la estación {ws_id}")
+
     def disconnect_station(ws_id: int, why: str) -> None:
         with ws_lock:
             stations[ws_id].state = DISCONNECTED
+        release_operators(ws_id)
         _ = last_seen.pop(("ws", ws_id), None)
         tell(WARNING, f"(kafka) estación {ws_id} desconectada: {why}")
         state_ins = bytes([PUBLISH_STATE, ws_id, DISCONNECTED])
@@ -789,6 +815,7 @@ def run_kafka(
         op_id, ws_id = ac.params
         if len(raw) == 3 and raw[2] == WATERING:
             reason = WATERING_OK
+            set_cur_station(op_id, ws_id)
             tell(OK, fmt_op_log(op_id, ws_id, "riego aceptado por la estación"))
         else:
             reason = STATION_UNAVAILABLE
@@ -866,8 +893,11 @@ def run_kafka(
         ws_id, state = raw[1], raw[2]
         with ws_lock:
             known = ws_id in stations
+            was_watering = known and stations[ws_id].state == WATERING
             if known:
                 stations[ws_id].state = state
+        if was_watering and state != WATERING:
+            release_operators(ws_id)
         if known and state != DISCONNECTED:
             seen("ws", ws_id)
         tell(OK, f"(kafka) estación {ws_id} -> {WS_STATE_NAMES[state]}")
@@ -895,6 +925,7 @@ def run_kafka(
         name = raw[5:name_end].decode(errors="replace")
         with ws_lock:
             taken = name_taken(stations, ws_id, name)
+            was_watering = ws_id in stations and stations[ws_id].state == WATERING
             if not taken:
                 stations[ws_id] = SimpleNamespace(
                     id=ws_id, x=raw[2], y=raw[3], name=name, state=state
@@ -905,6 +936,8 @@ def run_kafka(
             )
             tell(ERROR, f"(kafka) estación {ws_id}: el nombre '{name}' ya está en uso")
             return
+        if was_watering and state != WATERING:
+            release_operators(ws_id)
         if state != DISCONNECTED:
             seen("ws", ws_id)
         watchdog_queue.put(raw)

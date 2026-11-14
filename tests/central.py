@@ -1,72 +1,79 @@
 import os
-from pathlib import Path
-from queue import Empty, Queue
 import shutil
 import socket
 import sqlite3
 import threading
 import time
+import unittest
+from collections.abc import Callable
+from pathlib import Path
+from queue import Empty, Queue
 from types import SimpleNamespace
 from typing import override
-from collections.abc import Callable
-import unittest
 from unittest import mock
 
 import psutil
 
 import WM_Central as wm_central
-from WM_Central import ETX, FLUSH_DB, NACK, STX, WATERING
-from WM_Central import get_netparams
-from WM_Central import FIELD_OPERATORS, getdb
-from WM_Central import load_entities
-from WM_Central import (
-    AVAILABLE,
-    DISCONNECTED,
-    LEAK,
-    OUT_OF_SERVICE,
-    SERVER_ACK_WS_LOGIN,
-    SERVER_ACK_WS_REGISTER,
-    WS_LOGIN,
-    WS_REGISTER,
-    login_server,
-)
-from WM_Central import EXIT, OP_I_AM, PUBLISH_STATE, WS_I_AM, watchdog
+from tests import DOCKER_VOLUME, ENV_LOG_DIR, LOG_DIR
 from WM_Central import (
     ACK,
     ANS_WATERING,
     ASK_BUSY,
+    AVAILABLE,
     CUR_STATION,
+    DISCONNECTED,
+    ETX,
+    EXIT,
+    FIELD_OPERATORS,
+    FLUSH_DB,
     INSTRUCTION_FORMATS,
-    NON_EXISTENT_STATION,
+    LEAK,
+    NACK,
     NO_STATION,
-    OPERATOR_IS_BUSY,
+    NON_EXISTENT_STATION,
     OP_GOODBYE,
+    OP_I_AM,
     OP_LOGOUT_PLEASE,
     OP_LS,
     OP_PING,
+    OPERATOR_IS_BUSY,
+    OUT_OF_SERVICE,
     PING_OP,
+    PUBLISH_STATE,
     REQ_WATERING,
+    SERVER_ACK_WS_LOGIN,
+    SERVER_ACK_WS_REGISTER,
     STATION_UNAVAILABLE,
+    STX,
     T_OP_CHANNEL,
     T_OP_CONTROL,
     T_WATERING_REQUESTS,
     T_WS_CHANNEL,
     T_WS_CONTROL,
+    WATERING,
     WATERING_ASSIGN,
     WATERING_OK,
     WS_GOODBYE,
+    WS_I_AM,
+    WS_LOGIN,
     WS_LOGOUT_PLEASE,
     WS_LS,
     WS_PING,
+    WS_REGISTER,
     WS_WATERINFO,
     InsFmtError,
     compress_namespace,
     decompress_instruction,
+    get_netparams,
+    getdb,
+    load_entities,
+    login_server,
     main,
     reset_entities,
     run_kafka,
+    watchdog,
 )
-from tests import DOCKER_VOLUME, ENV_LOG_DIR, LOG_DIR
 
 DB_PATH = LOG_DIR / "wm.db"
 DB_BACKUP = LOG_DIR / "wm.db.testbackup"
@@ -726,6 +733,17 @@ class TestWatchdog(unittest.TestCase):
         self.assertIsNone(self.station(2))
         self.assertIsNone(self.operator(9))
 
+    def test_18_watering_assign_moves_operator(self):
+        self.q.put(self.op(1, 30, 40, FIELD_OPERATORS[0], NO_STATION))
+        self.q.put(bytes([WATERING_ASSIGN, 5, 1]))
+        self.q.put(bytes([WATERING_ASSIGN, 5, 77]))  # unknown operator
+        self.flush()
+        self.assertTrue(self.thread.is_alive())
+        self.assertEqual(self.operator(1), (1, 30, 40, FIELD_OPERATORS[0], 5))
+        self.q.put(bytes([WATERING_ASSIGN, NO_STATION, 1]))
+        self.flush()
+        self.assertEqual(self.operator(1), (1, 30, 40, FIELD_OPERATORS[0], NO_STATION))
+
 
 class TestInstructions(unittest.TestCase):
     def test_01_decompress_entities(self):
@@ -760,6 +778,10 @@ class TestInstructions(unittest.TestCase):
         self.assertEqual(
             decompress_instruction(bytes([PUBLISH_STATE, 3, WATERING])),
             SimpleNamespace(id=3, state=WATERING),
+        )
+        self.assertEqual(
+            decompress_instruction(bytes([WATERING_ASSIGN, 3, 1])),
+            SimpleNamespace(ws_id=3, op_id=1),
         )
         # Single byte instructions without parameters
         self.assertEqual(
@@ -950,6 +972,8 @@ class TestKafka(unittest.TestCase):
         self.shutdown: threading.Event
         self.thread: threading.Thread
         self.startup: list[tuple[str, bytes, bytes | None]]
+        self.ui_in: Queue[bytes]
+        self.ui_out: Queue[bytes]
 
     @override
     def setUp(self) -> None:
@@ -981,6 +1005,8 @@ class TestKafka(unittest.TestCase):
         self.lock = threading.Lock()
         self.wq = Queue()
         self.shutdown = threading.Event()
+        self.ui_in = Queue()
+        self.ui_out = Queue()
         self.thread = threading.Thread(
             target=run_kafka,
             name="test-kafka",
@@ -990,8 +1016,8 @@ class TestKafka(unittest.TestCase):
                 self.operators,
                 self.lock,
                 self.wq,
-                Queue(),  # ui_out
-                Queue(),  # ui_input
+                self.ui_out,
+                self.ui_in,
                 self.shutdown,
             ),
             daemon=True,
@@ -1173,9 +1199,17 @@ class TestKafka(unittest.TestCase):
 
     def test_11_station_goodbye(self):
         self.assertEqual(self.send(T_WS_CHANNEL, bytes([WS_GOODBYE, 1])), [])
-        self.assertEqual(self.watchdog(), [bytes([PUBLISH_STATE, 1, DISCONNECTED])])
+        # Operator 2 was at station 1, it is free now
+        self.assertEqual(
+            self.watchdog(),
+            [
+                bytes([WATERING_ASSIGN, NO_STATION, 2]),
+                bytes([PUBLISH_STATE, 1, DISCONNECTED]),
+            ],
+        )
         with self.lock:
             self.assertEqual(self.stations[1].state, DISCONNECTED)
+        self.assertEqual(self.operators[2].cur_station, NO_STATION)
 
     def test_12_waterinfo_while_watering(self):
         state = bytes([PUBLISH_STATE, 3, WATERING])
@@ -1252,14 +1286,49 @@ class TestKafka(unittest.TestCase):
         self.assertEqual(
             self.send(T_WS_CHANNEL, state), [self.answer(1, 3, WATERING_OK)]
         )
-        # The station's answer is still a regular state update
-        self.assertEqual(self.watchdog(), [state])
+        # The operator is now at the station, and the answer is still a
+        # regular state update
+        self.assertEqual(self.watchdog(), [bytes([WATERING_ASSIGN, 3, 1]), state])
+        self.assertEqual(self.operators[1].cur_station, 3)
         with self.lock:
             self.assertEqual(self.stations[3].state, WATERING)
         # Answered only once
         self.assertEqual(
             self.send(T_WS_CHANNEL, bytes([PUBLISH_STATE, 3, AVAILABLE])), []
         )
+
+    def test_19b_watering_operator_busy_until_station_finishes(self):
+        self.assign_watering(1, 3)
+        _ = self.send(T_WS_CHANNEL, bytes([PUBLISH_STATE, 3, WATERING]))
+        _ = self.watchdog()
+        # While the station waters, the operator can't take another one
+        self.assertEqual(
+            self.send(T_WATERING_REQUESTS, bytes([REQ_WATERING, 1, 1])),
+            [self.answer(1, 1, OPERATOR_IS_BUSY)],
+        )
+        self.assertEqual(
+            self.send(T_OP_CHANNEL, bytes([CUR_STATION, 1])),
+            [(T_OP_CONTROL, bytes([CUR_STATION, 1, 3]), bytes([1]))],
+        )
+        # Watering again does not release anyone
+        _ = self.send(T_WS_CHANNEL, bytes([PUBLISH_STATE, 3, WATERING]))
+        self.assertEqual(self.operators[1].cur_station, 3)
+        # The station is done: the operator is free and can water station 1
+        done = bytes([PUBLISH_STATE, 3, AVAILABLE])
+        self.assertEqual(self.send(T_WS_CHANNEL, done), [])
+        self.assertEqual(
+            self.watchdog(),
+            [bytes([PUBLISH_STATE, 3, WATERING]), bytes([WATERING_ASSIGN, NO_STATION, 1]), done],
+        )
+        self.assertEqual(self.operators[1].cur_station, NO_STATION)
+        self.assign_watering(1, 1)
+
+    def test_19c_station_reannouncing_releases_operator(self):
+        self.assign_watering(1, 3)
+        _ = self.send(T_WS_CHANNEL, bytes([PUBLISH_STATE, 3, WATERING]))
+        _ = self.watchdog()
+        _ = self.send(T_WS_CHANNEL, self.entity(WS_I_AM, 3, 0, 0, "Este", AVAILABLE))
+        self.assertEqual(self.operators[1].cur_station, NO_STATION)
 
     def test_20_watering_rejected_by_station(self):
         self.assign_watering(1, 3)
@@ -1319,7 +1388,8 @@ class TestKafka(unittest.TestCase):
         self.wait_until(disconnected, "silent stations still connected")
         self.assertEqual(
             sorted(self.watchdog()),
-            [bytes([PUBLISH_STATE, i, DISCONNECTED]) for i in (1, 2, 3)],
+            [bytes([WATERING_ASSIGN, NO_STATION, 2])]  # operator 2 was at 1
+            + [bytes([PUBLISH_STATE, i, DISCONNECTED]) for i in (1, 2, 3)],
         )
 
     @with_constants(HEARTBEAT_PERIOD=0.05, HEARTBEAT_TIMEOUT=0.4)
@@ -1354,8 +1424,11 @@ class TestKafka(unittest.TestCase):
         while time.monotonic() < deadline:
             _ = self.send(T_OP_CHANNEL, bytes([PING_OP, 1]))
             time.sleep(0.05)
-        self.assertEqual(self.operators[1].cur_station, 3)
         self.assertNotIn(bytes([OP_GOODBYE, 1]), self.watchdog())
+        # Still online: the heartbeat keeps pinging it
+        _ = self.kafka.take_produced()
+        ping = (T_OP_CONTROL, bytes([OP_PING, 1]), bytes([1]))
+        self.wait_until(lambda: ping in self.kafka.produced, "operator not pinged")
 
     # --- thread lifecycle ------------------------------------------------------
     def test_29_kafka_errors_and_empty_messages_ignored(self):
