@@ -9,7 +9,7 @@ from collections.abc import Callable
 from math import exp
 import os
 from pathlib import Path
-from queue import Queue
+from queue import Empty, Queue
 from random import randint
 import socket
 import sqlite3
@@ -127,6 +127,12 @@ NON_EXISTENT_OPERATOR = 0x02
 OPERATOR_IS_BUSY = 0x03
 STATION_UNAVAILABLE = 0x04
 
+# cur_station value of an operator that is not at any station
+NO_STATION = 0
+
+# Seconds that CENTRAL waits for a station to answer a WATERING_ASSIGN
+PENDING_LIFETIME = 5.0
+
 
 class InsFmtError(Exception):
     # TODO: add instruction format printing
@@ -142,7 +148,8 @@ class InsFmtError(Exception):
             xb_msg = f"esperaba {expected_bytes} bytes y tiene {len(i)} bytes"
         if self.msg:
             extra_info = ", " + self.msg
-        super().__init__(f"(opcode: {i[0]}) {xb_msg} {extra_info}")
+        opcode = i[0] if i else None
+        super().__init__(f"(opcode: {opcode}) {xb_msg} {extra_info}")
 
 
 def decompress_instruction(i: bytes) -> SimpleNamespace:
@@ -213,6 +220,7 @@ def decompress_instruction(i: bytes) -> SimpleNamespace:
         OP_GOODBYE: id_fmt,
         WS_I_AM: entity_fmt,
         OP_I_AM: entity_fmt,
+        PUBLISH_STATE: state_publish_fmt,
     }
     if i[0] not in inst_v:
         if len(i) == 1:
@@ -424,11 +432,31 @@ def watchdog(q: Queue[bytes], shutdown_event: threading.Event) -> None:
     _ = db.execute("PRAGMA synchronous=NORMAL")
     _ = db.execute("PRAGMA busy_timeout=5000")
     _ = db.execute("BEGIN")
+    committed_changes = db.total_changes
+
+    def commit() -> None:
+        nonlocal committed_changes
+        tell(OK, "(watchdog) updating database...")
+        db.commit()
+        tell(OK, "(watchdog) database updated")
+        _ = db.execute("BEGIN")
+        committed_changes = db.total_changes
+
     try:
         start = time.monotonic()
         while not shutdown_event.is_set():
-            ins = q.get()
-            if ins[0] == EXIT:
+            try:
+                # Timeout so the shutdown event is checked even with no traffic
+                ins = q.get(timeout=0.3)
+            except Empty:
+                if (
+                    time.monotonic() - start >= 1.0
+                    and db.total_changes != committed_changes
+                ):
+                    commit()
+                    start = time.monotonic()
+                continue
+            if ins[:1] == bytes([EXIT]):
                 break
 
             ns: SimpleNamespace
@@ -484,7 +512,7 @@ def watchdog(q: Queue[bytes], shutdown_event: threading.Event) -> None:
                         f"The station {ns.id} does not exist in the database",
                     )
             elif ins[0] == OP_I_AM:
-                tell(OK, f"(watchdog) updating operator {ns.x}")
+                tell(OK, f"(watchdog) updating operator {ns.id}")
                 cur = db.execute(
                     "UPDATE operators SET x = ?, y = ?, name = ?, cur_station = ? WHERE id = ?",
                     (ns.x, ns.y, ns.name, ns.cur_station, ns.id),
@@ -500,10 +528,7 @@ def watchdog(q: Queue[bytes], shutdown_event: threading.Event) -> None:
                     )
 
             if time.monotonic() - start >= 1.0 or ins[0] == FLUSH_DB:
-                tell(OK, "(watchdog) updating database...")
-                db.commit()
-                tell(OK, "(watchdog) database updated")
-                _ = db.execute("BEGIN")
+                commit()
                 start = time.monotonic()
 
     except (KeyboardInterrupt, SystemExit):
@@ -576,24 +601,20 @@ def run_kafka(
             return self.timeout_call(self, raw_invoker)
 
     class ActionChain:
-        MAX_LIFETIME: float = 5.0
-
         def __init__(self, producer: Producer, *actions: Action):
             self.timestamp: float = time.monotonic()
             self.actions: tuple[Action, ...] = actions
 
         def is_valid(self) -> bool:
-            return time.monotonic() - self.timestamp < ActionChain.MAX_LIFETIME
+            return time.monotonic() - self.timestamp < PENDING_LIFETIME
 
         def execute(self, raw_invoker: bytes) -> None:
-            if not self.is_valid():
-                for a in self.actions:
-                    v = a.timeout(raw_invoker)
-                    if v is None:
-                        continue
-                    producer.produce(*v)
+            """Run the actions, or their timeout calls if the chain expired"""
+            expired = not self.is_valid()
             for a in self.actions:
-                producer.produce(*a.do(raw_invoker))
+                v = a.timeout(raw_invoker) if expired else a.do(raw_invoker)
+                if v is not None:
+                    producer.produce(*v)
             _ = producer.poll(0)
 
     topics = [T_WATERING_REQUESTS, T_WS_CHANNEL, T_OP_CHANNEL]
@@ -617,10 +638,14 @@ def run_kafka(
                 tell(ERROR, f"(kafka) comando de la UI desconocido: {cmd!r}")
         _ = producer.poll(0)
 
+    def expire_pending():
+        for e in [e for e, chain in pending.items() if not chain.is_valid()]:
+            pending.pop(e).execute(b"")
+
     def fmt_op_log(op_id: int, ws_id: int | None, msg: str) -> str:
         ans: list[str] = ["(kafka) "]
         if op_id in operators:
-            ans.append(f"(operador {op_id}, '{operators[op_id].name})")
+            ans.append(f"(operador {op_id}, '{operators[op_id].name}')")
         else:
             ans.append(f"(operador {op_id})")
         if ws_id is not None:
@@ -635,10 +660,24 @@ def run_kafka(
         return "".join(ans)
 
     def on_reqwater_answer(ac: Action, raw: bytes) -> tuple[str, bytes, bytes]:
-        return ("", b"", b"")
+        # raw: [PUBLISH_STATE, ws_id, state] coming from the assigned station
+        op_id, ws_id = ac.params
+        if len(raw) == 3 and raw[2] == WATERING:
+            reason = WATERING_OK
+            tell(OK, fmt_op_log(op_id, ws_id, "riego aceptado por la estación"))
+        else:
+            reason = STATION_UNAVAILABLE
+            tell(WARNING, fmt_op_log(op_id, ws_id, "la estación rechazó el riego"))
+        return (ac.topic, bytes([ac.opcode, op_id, ws_id, reason]), bytes([op_id]))
 
     def on_reqwater_timeout(ac: Action, raw: bytes) -> tuple[str, bytes, bytes]:
-        return ("", b"", b"")
+        op_id, ws_id = ac.params
+        tell(WARNING, fmt_op_log(op_id, ws_id, "la estación no respondió a tiempo"))
+        return (
+            ac.topic,
+            bytes([ac.opcode, op_id, ws_id, STATION_UNAVAILABLE]),
+            bytes([op_id]),
+        )
 
     def on_request_watering(raw: bytes):
         if len(raw) != 3:
@@ -669,12 +708,15 @@ def run_kafka(
                     "el operador no existe, ui resuelve...",
                 ),
             )
-        elif operators[op_id].cur_station is not None:
+        elif operators[op_id].cur_station not in (None, NO_STATION):
             response = bytes([ANS_WATERING, op_id, ws_id, OPERATOR_IS_BUSY])
             producer.produce(T_OP_CONTROL, response, key)
             ui_out.put(response)
-            tell(WARNING, fmt_op_log(op_id, ws_id, "operador odupado"))
-        elif station.state != AVAILABLE:
+            tell(WARNING, fmt_op_log(op_id, ws_id, "operador ocupado"))
+        elif (
+            station.state != AVAILABLE
+            or Expectation(PUBLISH_STATE, ws_id) in pending
+        ):
             response = bytes([ANS_WATERING, op_id, ws_id, STATION_UNAVAILABLE])
             producer.produce(T_OP_CONTROL, response, key)
             tell(WARNING, fmt_op_log(op_id, ws_id, "estación no disponible"))
@@ -792,6 +834,7 @@ def run_kafka(
     try:
         while not shutdown_event.is_set():
             handle_ui()
+            expire_pending()
 
             msg = consumer.poll(0.2)
             if msg is None:
@@ -808,9 +851,9 @@ def run_kafka(
             opcode = raw[0]
             try:
                 if (e := Expectation.from_bytes(raw)) in pending:
-                    pending[e].execute(raw)
+                    # Answer the waiting party, the message is still routed below
+                    pending.pop(e).execute(raw)
                     # TODO: send ui_notification or acquire ui_out
-                    continue
                 if topic == T_WATERING_REQUESTS:
                     if opcode == REQ_WATERING:
                         on_request_watering(raw)

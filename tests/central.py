@@ -1,42 +1,77 @@
 import os
-import shutil
-import sqlite3
-from types import SimpleNamespace
-import unittest
-import threading
-from queue import Queue
-import socket
-import psutil
-import time
 from pathlib import Path
-
+from queue import Empty, Queue
+import shutil
+import socket
+import sqlite3
+import threading
+import time
+from types import SimpleNamespace
 from typing import override
+import unittest
+from unittest import mock
+import uuid
+from typing import Final
 
-from tests import LOG_DIR, DOCKER_VOLUME, ENV_LOG_DIR
-from WM_Central import FLUSH_DB, STX, ETX, NACK, WATERING
+from confluent_kafka import (
+    Consumer,
+    KafkaException,
+    OFFSET_BEGINNING,
+    Producer,
+    TopicPartition,
+)
+from confluent_kafka.admin import AdminClient
+from confluent_kafka.cimpl import NewTopic
+import psutil
 
-# Import functions to test
+import WM_Central as wm_central
+from WM_Central import ETX, FLUSH_DB, NACK, STX, WATERING
 from WM_Central import get_netparams
 from WM_Central import FIELD_OPERATORS, getdb
 from WM_Central import load_entities
 from WM_Central import (
-    DISCONNECTED,
     AVAILABLE,
+    DISCONNECTED,
     LEAK,
     OUT_OF_SERVICE,
-    WS_REGISTER,
-    WS_LOGIN,
     SERVER_ACK_WS_LOGIN,
     SERVER_ACK_WS_REGISTER,
+    WS_LOGIN,
+    WS_REGISTER,
     login_server,
 )
+from WM_Central import EXIT, OP_I_AM, PUBLISH_STATE, WS_I_AM, watchdog
 from WM_Central import (
-    EXIT,
-    WS_I_AM,
-    OP_I_AM,
-    PUBLISH_STATE,
-    watchdog,
+    ANS_WATERING,
+    NON_EXISTENT_STATION,
+    NO_STATION,
+    OPERATOR_IS_BUSY,
+    OP_GOODBYE,
+    REQ_WATERING,
+    STATION_UNAVAILABLE,
+    WATERING_ASSIGN,
+    WATERING_OK,
+    WS_GOODBYE,
+    WS_WATERINFO,
+    run_kafka,
 )
+from tests import DOCKER_VOLUME, ENV_LOG_DIR, LOG_DIR
+
+DB_PATH = LOG_DIR / "wm.db"
+DB_BACKUP = LOG_DIR / "wm.db.testbackup"
+
+
+def setUpModule() -> None:
+    """Keep the development database (.log/wm.db) safe from the tests"""
+    if DB_PATH.exists() and not DB_BACKUP.exists():
+        _ = DB_PATH.rename(DB_BACKUP)
+    DB_PATH.unlink(missing_ok=True)
+
+
+def tearDownModule() -> None:
+    DB_PATH.unlink(missing_ok=True)
+    if DB_BACKUP.exists():
+        _ = DB_BACKUP.rename(DB_PATH)
 
 
 class TestParams(unittest.TestCase):
@@ -83,23 +118,29 @@ class TestDBIntegrity(unittest.TestCase):
         self.db.close()
 
     def test_02_env_vars(self):
-        os.environ["DOCKER_VOLUME"] = str(DOCKER_VOLUME)
-        self.db = getdb()
+        with mock.patch.dict(os.environ, {"DOCKER_VOLUME": str(DOCKER_VOLUME)}):
+            self.db = getdb()
         self.assertTrue(DOCKER_VOLUME.exists())
-        del os.environ["DOCKER_VOLUME"]
         self.check_data(self.db)
         self.db.close()
 
-        os.environ["LOG_DIR"] = str(ENV_LOG_DIR)
-        self.db = getdb()
+        with mock.patch.dict(os.environ, {"LOG_DIR": str(ENV_LOG_DIR)}):
+            self.db = getdb()
         self.assertTrue(ENV_LOG_DIR.exists())
-        del os.environ["LOG_DIR"]
         self.check_data(self.db)
         self.db.close()
 
     @override
+    @classmethod
+    def setUpClass(cls) -> None:
+        DB_PATH.unlink(missing_ok=True)
+        shutil.rmtree(DOCKER_VOLUME, ignore_errors=True)
+        shutil.rmtree(ENV_LOG_DIR, ignore_errors=True)
+
+    @override
     def tearDown(self):
-        self.db.close()
+        if hasattr(self, "db"):
+            self.db.close()
 
     def check_data(self, db: sqlite3.Connection):
         db.row_factory = sqlite3.Row
@@ -115,7 +156,7 @@ class TestDBIntegrity(unittest.TestCase):
     @override
     @classmethod
     def tearDownClass(cls) -> None:
-        (LOG_DIR / "wm.db").unlink(missing_ok=True)
+        DB_PATH.unlink(missing_ok=True)
         shutil.rmtree(DOCKER_VOLUME, ignore_errors=True)
         shutil.rmtree(ENV_LOG_DIR, ignore_errors=True)
 
@@ -157,6 +198,7 @@ class TestEntities(unittest.TestCase):
 
     @override
     def setUp(self) -> None:
+        DB_PATH.unlink(missing_ok=True)
         self.db = getdb()
 
     @override
@@ -166,7 +208,7 @@ class TestEntities(unittest.TestCase):
     @override
     @classmethod
     def tearDownClass(cls) -> None:
-        os.remove(str(LOG_DIR / "wm.db"))
+        DB_PATH.unlink(missing_ok=True)
 
 
 class TestLoginServer(unittest.TestCase):
@@ -203,15 +245,11 @@ class TestLoginServer(unittest.TestCase):
         self.server.start()
 
     def wait_for_server(self):
-        available = False
-        while not available:
-            for conn in psutil.net_connections(kind="inet"):
-                if (
-                    conn.laddr
-                    and conn.laddr.port == self.login_port
-                    and conn.status == psutil.CONN_LISTEN
-                ):
-                    available = True
+        deadline = time.monotonic() + 5
+        while not self.server_is_alive():
+            if time.monotonic() > deadline:
+                self.fail(f"login server not listening on port {self.login_port}")
+            time.sleep(0.01)
 
     def client_interaction(self, msg: bytes) -> bytes:
         self.client = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -453,7 +491,12 @@ class TestWatchdog(unittest.TestCase):
     @override
     @classmethod
     def setUpClass(cls) -> None:
-        cls.db_path: Path = LOG_DIR / "wm.db"
+        cls.db_path: Path = DB_PATH
+
+    @override
+    @classmethod
+    def tearDownClass(cls) -> None:
+        DB_PATH.unlink(missing_ok=True)
 
     @override
     def setUp(self) -> None:
@@ -625,22 +668,413 @@ class TestWatchdog(unittest.TestCase):
         self.assertEqual(self.station(8), (8, 1, 1, "Final", AVAILABLE))
 
 
+KAFKA_BROKER = os.environ.get("WM_KAFKA", "localhost:9092")
+KAFKA_TIMEOUT = 20.0  # first message waits for the consumer group to join
+
+
 class TestKafka(unittest.TestCase):
+    """Runs the run_kafka thread against a real broker ($WM_KAFKA or localhost:9092)
+
+    Every test gets its own topics, so leftovers from other runs (or a real
+    CENTRAL sharing the broker) never reach the thread under test.
+
+    ui_out is deliberately never checked: the UI protocol will change. Effects
+    are observed through the in-memory entities, the watchdog queue and the
+    control topics (what operators and stations receive).
+    """
+
+    TOPIC_ATTRS: tuple[str, ...] = (
+        "T_WATERING_REQUESTS",
+        "T_OP_CONTROL",
+        "T_WS_CONTROL",
+        "T_WS_CHANNEL",
+        "T_OP_CHANNEL",
+    )
+
+    # Markers sent after instructions that should have no effect. Topics have one
+    # partition, so once the marker's effect shows up, everything sent before it
+    # on that topic was already processed (see assert_ignored).
+    # operator 200 announces itself -> reaches the watchdog
+    OP_MARKER: Final = bytes([OP_I_AM, 200, 0, 0, STX, *b"marker", ETX, NO_STATION])
+    # unknown station 200 publishes a state -> reaches the watchdog only
+    WS_MARKER: Final = bytes([PUBLISH_STATE, 200, AVAILABLE])
+    # operator 1 asks for unknown station 200 -> NON_EXISTENT_STATION on op-control
+    REQ_MARKER: Final = bytes([REQ_WATERING, 1, 200])
+
+    @override
+    def __init__(self, methodName: str = "runTest") -> None:
+        super().__init__(methodName)
+        self.topics: dict[str, str]
+        self.stations: dict[int, SimpleNamespace]
+        self.operators: dict[int, SimpleNamespace]
+        self.lock: threading.Lock
+        self.wq: Queue[bytes]
+        self.ui_out: Queue[bytes]
+        self.ui_in: Queue[bytes]
+        self.shutdown: threading.Event
+        self.thread: threading.Thread
+        self.control: Consumer
+
     @override
     @classmethod
-    def setUpClass(cls):
-        pass
+    def setUpClass(cls) -> None:
+        cls.admin: AdminClient = AdminClient({"bootstrap.servers": KAFKA_BROKER})
+        try:
+            _ = cls.admin.list_topics(timeout=5)
+        except KafkaException as err:
+            raise unittest.SkipTest(f"no Kafka broker at {KAFKA_BROKER}: {err}")
+        cls.producer: Producer = Producer({"bootstrap.servers": KAFKA_BROKER})
+
+    @override
+    @classmethod
+    def tearDownClass(cls) -> None:
+        _ = cls.producer.flush(5)
 
     @override
     def setUp(self) -> None:
-        pass
+        suffix = f"-test-{uuid.uuid4().hex[:8]}"
+        self.topics = {
+            attr: getattr(wm_central, attr) + suffix for attr in self.TOPIC_ATTRS
+        }
+        futures = self.admin.create_topics(
+            [
+                NewTopic(t, num_partitions=1, replication_factor=1)
+                for t in self.topics.values()
+            ]
+        )
+        for f in futures.values():
+            f.result(timeout=10)
+        for attr, topic in self.topics.items():
+            patcher = mock.patch.object(wm_central, attr, topic)
+            _ = patcher.start()
+            self.addCleanup(patcher.stop)
+
+        # Reads what CENTRAL sends to operators and stations
+        self.control = Consumer(
+            {
+                "bootstrap.servers": KAFKA_BROKER,
+                "group.id": "wm-central-tests" + suffix,
+                "enable.auto.commit": False,
+            }
+        )
+        self.control.assign(
+            [
+                TopicPartition(self.topics["T_OP_CONTROL"], 0, OFFSET_BEGINNING),
+                TopicPartition(self.topics["T_WS_CONTROL"], 0, OFFSET_BEGINNING),
+            ]
+        )
+
+        self.stations = {
+            1: SimpleNamespace(id=1, x=10, y=10, name="Norte", state=AVAILABLE),
+            2: SimpleNamespace(id=2, x=20, y=20, name="Sur", state=LEAK),
+            3: SimpleNamespace(id=3, x=30, y=30, name="Este", state=AVAILABLE),
+        }
+        self.operators = {
+            1: SimpleNamespace(id=1, x=0, y=0, name="Jeffrey", cur_station=None),
+            2: SimpleNamespace(id=2, x=5, y=5, name="Donald", cur_station=1),
+            3: SimpleNamespace(id=3, x=9, y=9, name="Charlie", cur_station=NO_STATION),
+        }
+        self.lock = threading.Lock()
+        self.wq = Queue()
+        self.ui_out = Queue()  # required by run_kafka, never checked
+        self.ui_in = Queue()
+        self.shutdown = threading.Event()
+        self.thread = threading.Thread(
+            target=run_kafka,
+            name="test-kafka",
+            args=(
+                KAFKA_BROKER,
+                self.stations,
+                self.operators,
+                self.lock,
+                self.wq,
+                self.ui_out,
+                self.ui_in,
+                self.shutdown,
+            ),
+            daemon=True,
+        )
+        self.thread.start()
 
     @override
     def tearDown(self) -> None:
-        pass
+        self.shutdown.set()
+        self.thread.join(timeout=10)
+        self.control.close()
+        futures = self.admin.delete_topics(list(self.topics.values()))
+        for f in futures.values():
+            try:
+                f.result(timeout=10)
+            except KafkaException:
+                pass
+        self.assertFalse(self.thread.is_alive(), "run_kafka did not stop")
 
+    # --- helpers ---------------------------------------------------------------
+    def send(self, attr: str, raw: bytes, key: bytes | None = None) -> None:
+        self.producer.produce(self.topics[attr], raw, key)
+        _ = self.producer.flush(5)
+
+    def next_watchdog(self, timeout: float = KAFKA_TIMEOUT) -> bytes:
+        try:
+            return self.wq.get(timeout=timeout)
+        except Empty:
+            self.fail(f"nothing reached the watchdog queue in {timeout}s")
+
+    def next_control(self, timeout: float = KAFKA_TIMEOUT) -> tuple[str, bytes, bytes]:
+        """(topic, key, value) of the next message CENTRAL produced"""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            msg = self.control.poll(0.2)
+            if msg is None or msg.error():
+                continue
+            topic, key, value = (msg.topic(), msg.key(), msg.value())
+            assert topic is not None
+            assert key is not None
+            assert value is not None
+            return topic, key, value
+        self.fail(f"CENTRAL produced nothing in {timeout}s")
+
+    def assert_no_control(self, wait: float = 1.5) -> None:
+        msg = self.control.poll(wait)
+        self.assertIsNone(msg, f"unexpected message: {msg and msg.value()!r}")
+
+    def assert_ignored(self, attr: str) -> None:
+        """What was sent before through `attr` reached neither the db nor Kafka
+
+        The marker's effect must be the first one observed: nothing earlier was
+        queued for the watchdog or produced to the control topics.
+        """
+        if attr == "T_WATERING_REQUESTS":
+            self.send(attr, self.REQ_MARKER)
+            self.assertEqual(
+                self.next_control(), self.op_control(1, 200, NON_EXISTENT_STATION)
+            )
+            self.assertTrue(self.wq.empty(), f"watchdog got {list(self.wq.queue)!r}")
+        else:
+            marker = self.OP_MARKER if attr == "T_OP_CHANNEL" else self.WS_MARKER
+            self.send(attr, marker)
+            self.assertEqual(self.next_watchdog(), marker)
+            _ = self.operators.pop(200, None)  # forget the marker operator
+        self.assertTrue(self.thread.is_alive())
+
+    @staticmethod
+    def entity(opcode: int, id: int, x: int, y: int, name: str, last: int) -> bytes:
+        return bytes([opcode, id, x, y, STX]) + name.encode() + bytes([ETX, last])
+
+    def op_control(
+        self, op_id: int, ws_id: int, reason: int
+    ) -> tuple[str, bytes, bytes]:
+        return (
+            self.topics["T_OP_CONTROL"],
+            bytes([op_id]),
+            bytes([ANS_WATERING, op_id, ws_id, reason]),
+        )
+
+    def assign_watering(self, op_id: int, ws_id: int) -> None:
+        """Ask for watering and check CENTRAL forwards it to the station"""
+        self.send("T_WATERING_REQUESTS", bytes([REQ_WATERING, op_id, ws_id]))
+        self.assertEqual(
+            self.next_control(),
+            (
+                self.topics["T_WS_CONTROL"],
+                bytes([op_id]),
+                bytes([WATERING_ASSIGN, ws_id, op_id]),
+            ),
+        )
+
+    # --- operators channel -----------------------------------------------------
     def test_01_tolerate_new_operator(self):
-        pass
+        raw = self.entity(OP_I_AM, 9, 3, 4, "Nuevo", NO_STATION)
+        self.send("T_OP_CHANNEL", raw)
+        self.assertEqual(self.next_watchdog(), raw)
+        self.assertEqual(
+            self.operators[9],
+            SimpleNamespace(id=9, x=3, y=4, name="Nuevo", cur_station=NO_STATION),
+        )
 
     def test_02_tolerate_operator_update(self):
-        pass
+        raw = self.entity(OP_I_AM, 1, 50, 60, "Jeffrey Jr", 3)
+        self.send("T_OP_CHANNEL", raw)
+        self.assertEqual(self.next_watchdog(), raw)
+        self.assertEqual(
+            self.operators[1],
+            SimpleNamespace(id=1, x=50, y=60, name="Jeffrey Jr", cur_station=3),
+        )
+        self.assertEqual(len(self.operators), 3)
+
+    def test_03_malformed_operator_instructions_ignored(self):
+        before = {k: SimpleNamespace(**vars(v)) for k, v in self.operators.items()}
+        for raw in (
+            bytes([OP_I_AM, 1, 2, 3]),  # too short
+            bytes([OP_I_AM, 1, 2, 3, 0x00, 65, ETX, 0]),  # no STX
+            bytes([OP_I_AM, 1, 2, 3, STX, 65, 66, 0]),  # no ETX
+            bytes([OP_GOODBYE, 1, 2]),  # wrong length
+            bytes([0xFE, 1]),  # unknown opcode
+        ):
+            self.send("T_OP_CHANNEL", raw)
+        self.assert_ignored("T_OP_CHANNEL")
+        self.assertEqual(self.operators, before)
+
+    def test_04_operator_goodbye_tolerated(self):
+        before = {k: SimpleNamespace(**vars(v)) for k, v in self.operators.items()}
+        self.send("T_OP_CHANNEL", bytes([OP_GOODBYE, 1]))
+        self.assert_ignored("T_OP_CHANNEL")
+        self.assertEqual(self.operators, before)
+
+    # --- stations channel ------------------------------------------------------
+    def test_05_station_i_am_inserts_and_updates(self):
+        new = self.entity(WS_I_AM, 5, 1, 2, "Oeste", WATERING)
+        self.send("T_WS_CHANNEL", new)
+        self.assertEqual(self.next_watchdog(), new)
+        upd = self.entity(WS_I_AM, 1, 11, 12, "Norte 2", OUT_OF_SERVICE)
+        self.send("T_WS_CHANNEL", upd)
+        self.assertEqual(self.next_watchdog(), upd)
+        with self.lock:
+            self.assertEqual(
+                self.stations[5],
+                SimpleNamespace(id=5, x=1, y=2, name="Oeste", state=WATERING),
+            )
+            self.assertEqual(
+                self.stations[1],
+                SimpleNamespace(id=1, x=11, y=12, name="Norte 2", state=OUT_OF_SERVICE),
+            )
+
+    def test_06_publish_state(self):
+        raw = bytes([PUBLISH_STATE, 2, AVAILABLE])
+        self.send("T_WS_CHANNEL", raw)
+        self.assertEqual(self.next_watchdog(), raw)
+        with self.lock:
+            self.assertEqual(self.stations[2].state, AVAILABLE)
+
+    def test_07_station_goodbye(self):
+        self.send("T_WS_CHANNEL", bytes([WS_GOODBYE, 1]))
+        disconnected = bytes([PUBLISH_STATE, 1, DISCONNECTED])
+        self.assertEqual(self.next_watchdog(), disconnected)
+        with self.lock:
+            self.assertEqual(self.stations[1].state, DISCONNECTED)
+
+    def test_08_unknown_station_goodbye_ignored(self):
+        self.send("T_WS_CHANNEL", bytes([WS_GOODBYE, 99]))
+        self.assert_ignored("T_WS_CHANNEL")
+        with self.lock:
+            self.assertNotIn(99, self.stations)
+
+    def test_09_waterinfo_tolerated(self):
+        with self.lock:
+            before = {k: SimpleNamespace(**vars(v)) for k, v in self.stations.items()}
+        self.send("T_WS_CHANNEL", bytes([WS_WATERINFO, 1, 12, 34]))
+        self.assert_ignored("T_WS_CHANNEL")
+        with self.lock:
+            self.assertEqual(self.stations, before)
+
+    def test_10_malformed_station_instructions_ignored(self):
+        with self.lock:
+            before = {k: SimpleNamespace(**vars(v)) for k, v in self.stations.items()}
+        for raw in (
+            bytes([PUBLISH_STATE, 1]),  # too short
+            bytes([PUBLISH_STATE, 1, 0xEE]),  # unknown state
+            bytes([WS_I_AM, 1, 2, 3]),  # too short
+            bytes([WS_I_AM, 1, 2, 3, STX, 65, 66, AVAILABLE]),  # no ETX
+            bytes([WS_I_AM, 1, 2, 3, STX, 65, ETX, 0xEE]),  # unknown state
+            bytes([WS_GOODBYE, 1, 2]),  # wrong length
+            bytes([WS_WATERINFO, 1, 2]),  # wrong length
+            bytes([0xFE, 1]),  # unknown opcode
+        ):
+            self.send("T_WS_CHANNEL", raw)
+        self.assert_ignored("T_WS_CHANNEL")
+        with self.lock:
+            self.assertEqual(self.stations, before)
+
+    # --- watering requests -----------------------------------------------------
+    def test_11_request_nonexistent_station(self):
+        self.send("T_WATERING_REQUESTS", bytes([REQ_WATERING, 1, 99]))
+        self.assertEqual(
+            self.next_control(), self.op_control(1, 99, NON_EXISTENT_STATION)
+        )
+
+    def test_12_request_nonexistent_operator(self):
+        self.send("T_WATERING_REQUESTS", bytes([REQ_WATERING, 50, 1]))
+        # Left for the UI to resolve: nothing is sent to the operator
+        self.assert_ignored("T_WATERING_REQUESTS")
+
+    def test_13_request_operator_busy(self):
+        self.send("T_WATERING_REQUESTS", bytes([REQ_WATERING, 2, 3]))
+        self.assertEqual(self.next_control(), self.op_control(2, 3, OPERATOR_IS_BUSY))
+
+    def test_14_request_station_unavailable(self):
+        self.send("T_WATERING_REQUESTS", bytes([REQ_WATERING, 1, 2]))
+        self.assertEqual(
+            self.next_control(), self.op_control(1, 2, STATION_UNAVAILABLE)
+        )
+        self.assert_ignored("T_WATERING_REQUESTS")
+
+    def test_15_malformed_request_ignored(self):
+        self.send("T_WATERING_REQUESTS", bytes([REQ_WATERING, 1]))
+        self.send("T_WATERING_REQUESTS", bytes([REQ_WATERING, 1, 3, 4]))
+        self.assert_ignored("T_WATERING_REQUESTS")
+
+    def test_16_watering_accepted_by_station(self):
+        self.assign_watering(1, 3)
+        state = bytes([PUBLISH_STATE, 3, WATERING])
+        self.send("T_WS_CHANNEL", state)
+        self.assertEqual(self.next_control(), self.op_control(1, 3, WATERING_OK))
+        # The station's answer is still a regular state update
+        self.assertEqual(self.next_watchdog(), state)
+        with self.lock:
+            self.assertEqual(self.stations[3].state, WATERING)
+
+    def test_17_watering_rejected_by_station(self):
+        self.assign_watering(1, 3)
+        self.send("T_WS_CHANNEL", bytes([PUBLISH_STATE, 3, OUT_OF_SERVICE]))
+        self.assertEqual(
+            self.next_control(), self.op_control(1, 3, STATION_UNAVAILABLE)
+        )
+        self.assertEqual(
+            self.next_watchdog(), bytes([PUBLISH_STATE, 3, OUT_OF_SERVICE])
+        )
+        with self.lock:
+            self.assertEqual(self.stations[3].state, OUT_OF_SERVICE)
+
+    def test_18_station_busy_while_pending(self):
+        self.assign_watering(1, 3)
+        # Operator 3 has cur_station == NO_STATION, so it is free
+        self.send("T_WATERING_REQUESTS", bytes([REQ_WATERING, 3, 3]))
+        self.assertEqual(
+            self.next_control(), self.op_control(3, 3, STATION_UNAVAILABLE)
+        )
+
+    def test_19_watering_timeout(self):
+        with mock.patch.object(wm_central, "PENDING_LIFETIME", 1.0):
+            self.assign_watering(1, 3)
+            # The station never answers
+            self.assertEqual(
+                self.next_control(timeout=5), self.op_control(1, 3, STATION_UNAVAILABLE)
+            )
+            # A late answer is only a state update, the operator was already told
+            late = bytes([PUBLISH_STATE, 3, WATERING])
+            self.send("T_WS_CHANNEL", late)
+            self.assertEqual(self.next_watchdog(), late)
+            self.assert_no_control()
+
+    def test_20_announced_operator_without_station_is_free(self):
+        raw = self.entity(OP_I_AM, 2, 5, 5, "Donald", NO_STATION)
+        self.send("T_OP_CHANNEL", raw)
+        self.assertEqual(self.next_watchdog(), raw)
+        self.assign_watering(2, 3)
+
+    # --- thread lifecycle ------------------------------------------------------
+    def test_21_ui_commands_do_not_crash(self):
+        self.ui_in.put(b"\x01")
+        self.ui_in.put(b"\x01\x02")
+        self.assert_ignored("T_OP_CHANNEL")  # the loop is running
+        deadline = time.monotonic() + 2
+        while not self.ui_in.empty() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertTrue(self.ui_in.empty())
+        self.assertTrue(self.thread.is_alive())
+
+    def test_22_shutdown_stops_thread_and_watchdog(self):
+        self.shutdown.set()
+        self.thread.join(timeout=10)
+        self.assertFalse(self.thread.is_alive())
+        self.assertEqual(self.next_watchdog(), bytes([EXIT]))
