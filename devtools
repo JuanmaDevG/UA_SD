@@ -25,7 +25,7 @@ usage_message=$(
   cat <<EOT
 Commands:
   h                 - Print this help message
-  notools           - Unload devtools
+  no                - Unload devtools
   manager <option>  - Manage this project development environment
     <option>:
       build              - Build the container (image 'wm')
@@ -170,12 +170,12 @@ wm_tests() {
   (cd "$PROJECT_DIR" && python3 run_tests "$@")
 }
 
-notools() {
+no() {
   deactivate 2>/dev/null
   unset usage_message
   unset PROJECT_DIR KAFKA_VERSION WM_KAFKA WM_PORT
 
-  unset -f notools
+  unset -f no
   unset -f manager
   unset -f kafka
   unset -f wm_central wm_fo wm_ws_m wm_ws_e wm_tests

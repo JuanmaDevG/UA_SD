@@ -6,7 +6,6 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from math import exp
 import os
 from pathlib import Path
 from queue import Empty, Queue
@@ -65,8 +64,14 @@ LEAK = 3
 OUT_OF_SERVICE = 4
 
 # WS state metadata
-WS_STATES = (DISCONNECTED, AVAILABLE, WATERING, LEAK, OUT_OF_SERVICE)
-WS_STATE_NAMES = ["DISCONNECTED", "AVAILABLE", "WATERING", "LEAK", "OUT_OF_SERVICE"]
+WS_STATES: tuple[int, ...] = (DISCONNECTED, AVAILABLE, WATERING, LEAK, OUT_OF_SERVICE)
+WS_STATE_NAMES: list[str] = [
+    "DISCONNECTED",
+    "AVAILABLE",
+    "WATERING",
+    "LEAK",
+    "OUT_OF_SERVICE",
+]
 
 
 # Kafka topics
@@ -90,27 +95,28 @@ WS_LOGIN = 0x06  # [id]
 SERVER_ACK_WS_LOGIN = 0x07  # [id, x, y, STX, name (n bytes), ETX, state]
 SERVER_ACK_WS_REGISTER = 0x08  # [id]
 
-# central -> operator instructions
-OP_PING = 0x09  # [op_id]
-OP_LS = 0x0A
-OP_LOGOUT_PLEASE = 0x0B  # [op_id]
+# central -> operator instructions (topic T_OP_CONTROL)
+OP_PING = 0x09  # [op_id] heartbeat, answered with PING_OP or OP_I_AM
+OP_LS = 0x0A  # [] roll call: every operator must answer with OP_I_AM
+OP_LOGOUT_PLEASE = 0x0B  # [op_id] the operator was rejected and must log out
 ANS_WATERING = 0x0C  # [op_id, ws_id, REASON]
-PING_OP = 0x0D  # [op_id]
+PING_OP = 0x0D  # [op_id] operator's answer to OP_PING (topic T_OP_CHANNEL)
 
 # operator -> central instructions
-REQ_WATERING = 0x0E  # [op_id, ws_id]
-CUR_STATION = 0x0F  # [op_id]
+REQ_WATERING = 0x0E  # [op_id, ws_id] (topic T_WATERING_REQUESTS)
+# [op_id] (T_OP_CHANNEL), answered on T_OP_CONTROL with [op_id, cur_station]
+CUR_STATION = 0x0F
 OP_I_AM = 0x10  # [op_id, x, y, STX, name (n bytes), ETX, cur_station]
 OP_GOODBYE = 0x11  # [op_id]
 
-# central -> station instructions
-WS_PING = 0x12  # [ws_id]
-WS_LS = 0x13
-WS_LOGOUT_PLEASE = 0x14  # [ws_id]
+# central -> station instructions (topic T_WS_CONTROL)
+WS_PING = 0x12  # [ws_id] heartbeat, answered with PUBLISH_STATE (or any message)
+WS_LS = 0x13  # [] roll call: every station must answer with WS_I_AM
+WS_LOGOUT_PLEASE = 0x14  # [ws_id] the station was rejected and must log out
 WATERING_ASSIGN = 0x15  # [ws_id, op_id]
-ASK_BUSY = 0x16  # [ws_id]
+ASK_BUSY = 0x16  # [ws_id] the station must republish its state (PUBLISH_STATE)
 
-# station -> central instructions
+# station -> central instructions (topic T_WS_CHANNEL)
 PUBLISH_STATE = 0x17  # [ws_id, state]
 WS_I_AM = 0x18  # [ws_id, x, y, STX, name (n bytes), ETX, state]
 WS_GOODBYE = 0x19  # [ws_id]
@@ -133,9 +139,43 @@ NO_STATION = 0
 # Seconds that CENTRAL waits for a station to answer a WATERING_ASSIGN
 PENDING_LIFETIME = 5.0
 
+# Heartbeat: live stations and operators are pinged every HEARTBEAT_PERIOD
+# seconds, and dropped when nothing is heard from them in HEARTBEAT_TIMEOUT
+HEARTBEAT_PERIOD = 5.0
+HEARTBEAT_TIMEOUT = 15.0
+
+# Expected format of every instruction, shown in format errors
+INSTRUCTION_FORMATS: dict[int, str] = {
+    EXIT: "EXIT []",
+    NACK: "NACK []",
+    ACK: "ACK []",
+    WS_REGISTER: "WS_REGISTER [id, x, y, STX, name, ETX, state]",
+    WS_LOGIN: "WS_LOGIN [id]",
+    SERVER_ACK_WS_LOGIN: "SERVER_ACK_WS_LOGIN [id, x, y, STX, name, ETX, state]",
+    SERVER_ACK_WS_REGISTER: "SERVER_ACK_WS_REGISTER [id]",
+    OP_PING: "OP_PING [op_id]",
+    OP_LS: "OP_LS []",
+    OP_LOGOUT_PLEASE: "OP_LOGOUT_PLEASE [op_id]",
+    ANS_WATERING: "ANS_WATERING [op_id, ws_id, reason]",
+    PING_OP: "PING_OP [op_id]",
+    REQ_WATERING: "REQ_WATERING [op_id, ws_id]",
+    CUR_STATION: "CUR_STATION [op_id]",
+    OP_I_AM: "OP_I_AM [op_id, x, y, STX, name, ETX, cur_station]",
+    OP_GOODBYE: "OP_GOODBYE [op_id]",
+    WS_PING: "WS_PING [ws_id]",
+    WS_LS: "WS_LS []",
+    WS_LOGOUT_PLEASE: "WS_LOGOUT_PLEASE [ws_id]",
+    WATERING_ASSIGN: "WATERING_ASSIGN [ws_id, op_id]",
+    ASK_BUSY: "ASK_BUSY [ws_id]",
+    PUBLISH_STATE: "PUBLISH_STATE [ws_id, state]",
+    WS_I_AM: "WS_I_AM [ws_id, x, y, STX, name, ETX, state]",
+    WS_GOODBYE: "WS_GOODBYE [ws_id]",
+    WS_WATERINFO: "WS_WATERINFO [ws_id, lpm, accum]",
+    FLUSH_DB: "FLUSH_DB []",
+}
+
 
 class InsFmtError(Exception):
-    # TODO: add instruction format printing
     def __init__(
         self, i: bytes, msg: str | Exception = "", expected_bytes: int | None = None
     ) -> None:
@@ -149,7 +189,11 @@ class InsFmtError(Exception):
         if self.msg:
             extra_info = ", " + self.msg
         opcode = i[0] if i else None
-        super().__init__(f"(opcode: {opcode}) {xb_msg} {extra_info}")
+        self.format: str | None = (
+            INSTRUCTION_FORMATS.get(opcode) if opcode is not None else None
+        )
+        fmt_info = f" (formato: {self.format})" if self.format else "desconocido"
+        super().__init__(f"(opcode: {opcode}) {xb_msg} {extra_info} {fmt_info}")
 
 
 def decompress_instruction(i: bytes) -> SimpleNamespace:
@@ -330,6 +374,17 @@ def load_entities(
     return extract("stations"), extract("operators")
 
 
+def reset_entities(db: sqlite3.Connection) -> None:
+    """Forget the runtime state saved by a previous execution
+
+    Nobody is connected when CENTRAL starts: stations are DISCONNECTED and
+    operators at NO_STATION until they announce themselves again.
+    """
+    _ = db.execute("UPDATE stations SET state = ?", (DISCONNECTED,))
+    _ = db.execute("UPDATE operators SET cur_station = ?", (NO_STATION,))
+    db.commit()
+
+
 def ws_login(
     ins: SimpleNamespace, stations: dict[int, SimpleNamespace], ws_lock: threading.Lock
 ) -> bytes:
@@ -358,6 +413,12 @@ def ws_register(
     tell(OK, f"(login server) comando REGISTER con id={ins.id}")
 
     with ws_lock:
+        if any(s.name == ins.name and s.id != ins.id for s in stations.values()):
+            tell(
+                ERROR,
+                f"(login server) el nombre '{ins.name}' ya pertenece a otra estación",
+            )
+            return bytes([NACK])
         if ins.id in stations:
             tell(
                 WARNING,
@@ -466,66 +527,78 @@ def watchdog(q: Queue[bytes], shutdown_event: threading.Event) -> None:
                 tell(ERROR, str(err))
                 continue
 
-            if ins[0] == WS_REGISTER or ins[0] == WS_I_AM:
-                r = db.execute(
-                    "SELECT id FROM stations WHERE id = ?", (ns.id,)
-                ).fetchone()
-                if r is None:
-                    _ = db.execute(
-                        "INSERT INTO stations VALUES (?,?,?,?,?)",
-                        (ns.id, ns.x, ns.y, ns.name, ns.state),
-                    )
+            try:
+                if ins[0] == WS_REGISTER or ins[0] == WS_I_AM:
+                    r = db.execute(
+                        "SELECT id FROM stations WHERE id = ?", (ns.id,)
+                    ).fetchone()
+                    if r is None:
+                        _ = db.execute(
+                            "INSERT INTO stations VALUES (?,?,?,?,?)",
+                            (ns.id, ns.x, ns.y, ns.name, ns.state),
+                        )
+                        tell(
+                            OK,
+                            f"(watchdog) added watering station {ns.id}: {ns.name}({ns.x},{ns.y}) {WS_STATE_NAMES[ns.state]}",
+                        )
+                    else:
+                        _ = db.execute(
+                            "UPDATE stations SET x = ?, y = ?, name = ?,"
+                            + "state = ? WHERE id = ?",
+                            (ns.x, ns.y, ns.name, ns.state, ns.id),
+                        )
+                        tell(
+                            WARNING,
+                            f"(watchdog) updated watering station {ns.id}: {ns.name}({ns.x},{ns.y}) {WS_STATE_NAMES[ns.state]}",
+                        )
+                elif ins[0] == WS_LOGIN:
+                    r = db.execute(
+                        "SELECT * FROM stations WHERE id = ?", (ns.id,)
+                    ).fetchone()
+                    if r is None:
+                        tell(
+                            WARNING,
+                            f"(watchdog) an unkown station ({ns.id})was trying to log into the database, ignoring...",
+                        )
+                elif ins[0] == PUBLISH_STATE:
                     tell(
                         OK,
-                        f"(watchdog) added watering station {ns.id}: {ns.name}({ns.x},{ns.y}) {WS_STATE_NAMES[ns.state]}",
+                        f"(watchdog) updating station {ns.id} to {WS_STATE_NAMES[ns.state]}...",
                     )
-                else:
-                    _ = db.execute(
-                        "UPDATE stations SET x = ?, y = ?, name = ?,"
-                        + "state = ? WHERE id = ?",
-                        (ns.x, ns.y, ns.name, ns.state, ns.id),
+                    cursor = db.execute(
+                        "UPDATE stations SET state = ? WHERE id = ?", (ns.state, ns.id)
                     )
-                    tell(
-                        WARNING,
-                        f"(watchdog) updated watering station {ns.id}: {ns.name}({ns.x},{ns.y}) {WS_STATE_NAMES[ns.state]}",
+                    if cursor.rowcount == 0:
+                        tell(
+                            ERROR,
+                            f"The station {ns.id} does not exist in the database",
+                        )
+                elif ins[0] == OP_I_AM:
+                    tell(OK, f"(watchdog) updating operator {ns.id}")
+                    cur = db.execute(
+                        "UPDATE operators SET x = ?, y = ?, name = ?, cur_station = ? WHERE id = ?",
+                        (ns.x, ns.y, ns.name, ns.cur_station, ns.id),
                     )
-            elif ins[0] == WS_LOGIN:
-                r = db.execute(
-                    "SELECT * FROM stations WHERE id = ?", (ns.id,)
-                ).fetchone()
-                if r is None:
-                    tell(
-                        WARNING,
-                        f"(watchdog) an unkown station ({ns.id})was trying to log into the database, ignoring...",
+                    if cur.rowcount == 0:
+                        _ = db.execute(
+                            "INSERT INTO operators VALUES (?,?,?,?,?)",
+                            (ns.id, ns.x, ns.y, ns.name, ns.cur_station),
+                        )
+                        tell(
+                            WARNING,
+                            f"(watchdog) new operator {ns.id}: {ns.name} ({ns.x},{ns.y})",
+                        )
+                elif ins[0] == OP_GOODBYE:
+                    cur = db.execute(
+                        "UPDATE operators SET cur_station = ? WHERE id = ?",
+                        (NO_STATION, ns.id),
                     )
-            elif ins[0] == PUBLISH_STATE:
-                tell(
-                    OK,
-                    f"(watchdog) updating station {ns.id} to {WS_STATE_NAMES[ns.state]}...",
-                )
-                cursor = db.execute(
-                    "UPDATE stations SET state = ? WHERE id = ?", (ns.state, ns.id)
-                )
-                if cursor.rowcount == 0:
-                    tell(
-                        ERROR,
-                        f"The station {ns.id} does not exist in the database",
-                    )
-            elif ins[0] == OP_I_AM:
-                tell(OK, f"(watchdog) updating operator {ns.id}")
-                cur = db.execute(
-                    "UPDATE operators SET x = ?, y = ?, name = ?, cur_station = ? WHERE id = ?",
-                    (ns.x, ns.y, ns.name, ns.cur_station, ns.id),
-                )
-                if cur.rowcount == 0:
-                    _ = db.execute(
-                        "INSERT INTO operators VALUES (?,?,?,?,?)",
-                        (ns.id, ns.x, ns.y, ns.name, ns.cur_station),
-                    )
-                    tell(
-                        WARNING,
-                        f"(watchdog) new operator {ns.id}: {ns.name} ({ns.x},{ns.y})",
-                    )
+                    if cur.rowcount == 0:
+                        tell(ERROR, f"(watchdog) the operator {ns.id} does not exist")
+                    else:
+                        tell(OK, f"(watchdog) operator {ns.id} freed")
+            except sqlite3.IntegrityError as err:
+                tell(ERROR, f"(watchdog) {err}, ignoring {ins!r}")
 
             if time.monotonic() - start >= 1.0 or ins[0] == FLUSH_DB:
                 commit()
@@ -627,6 +700,10 @@ def run_kafka(
         }
     )
     pending: dict[Expectation, ActionChain] = {}
+    # Heartbeat bookkeeping: last time each ("ws" | "op", id) was heard from
+    last_seen: dict[tuple[str, int], float] = {}
+    online_ops: set[int] = set()  # operators announced since CENTRAL started
+    next_beat: float = time.monotonic() + HEARTBEAT_PERIOD
 
     def handle_ui():
         while not ui_input.empty():
@@ -637,6 +714,54 @@ def run_kafka(
             else:
                 tell(ERROR, f"(kafka) comando de la UI desconocido: {cmd!r}")
         _ = producer.poll(0)
+
+    def seen(kind: str, entity_id: int) -> None:
+        last_seen[(kind, entity_id)] = time.monotonic()
+
+    def disconnect_station(ws_id: int, why: str) -> None:
+        with ws_lock:
+            stations[ws_id].state = DISCONNECTED
+        _ = last_seen.pop(("ws", ws_id), None)
+        tell(WARNING, f"(kafka) estación {ws_id} desconectada: {why}")
+        state_ins = bytes([PUBLISH_STATE, ws_id, DISCONNECTED])
+        watchdog_queue.put(state_ins)
+        ui_out.put(state_ins)
+
+    def free_operator(op_id: int, why: str) -> None:
+        operators[op_id].cur_station = NO_STATION
+        online_ops.discard(op_id)
+        _ = last_seen.pop(("op", op_id), None)
+        tell(OK, f"(kafka) el operador {op_id} se ha desconectado: {why}")
+        goodbye = bytes([OP_GOODBYE, op_id])
+        watchdog_queue.put(goodbye)
+        ui_out.put(goodbye)
+
+    def heartbeat() -> None:
+        """Ping whoever is alive, drop whoever stopped answering"""
+        nonlocal next_beat
+        now = time.monotonic()
+        if now < next_beat:
+            return
+        next_beat = now + HEARTBEAT_PERIOD
+        with ws_lock:
+            live_ws = [i for i, ws in stations.items() if ws.state != DISCONNECTED]
+        for ws_id in live_ws:
+            # Stations logged in through the login server get a grace period
+            if now - last_seen.setdefault(("ws", ws_id), now) >= HEARTBEAT_TIMEOUT:
+                disconnect_station(ws_id, "no responde al ping")
+            else:
+                producer.produce(T_WS_CONTROL, bytes([WS_PING, ws_id]), bytes([ws_id]))
+        for op_id in sorted(online_ops):
+            if now - last_seen.setdefault(("op", op_id), now) >= HEARTBEAT_TIMEOUT:
+                free_operator(op_id, "no responde al ping")
+            else:
+                producer.produce(T_OP_CONTROL, bytes([OP_PING, op_id]), bytes([op_id]))
+        _ = producer.poll(0)
+
+    def name_taken(
+        entities: dict[int, SimpleNamespace], entity_id: int, name: str
+    ) -> bool:
+        return any(e.name == name and e.id != entity_id for e in entities.values())
 
     def expire_pending():
         for e in [e for e, chain in pending.items() if not chain.is_valid()]:
@@ -685,6 +810,8 @@ def run_kafka(
         op_id, ws_id = raw[1], raw[2]
         station: SimpleNamespace | None
         key = bytes([op_id])
+        if op_id in online_ops:
+            seen("op", op_id)
         with ws_lock:
             station = stations.get(ws_id)
         if station is None:
@@ -713,10 +840,7 @@ def run_kafka(
             producer.produce(T_OP_CONTROL, response, key)
             ui_out.put(response)
             tell(WARNING, fmt_op_log(op_id, ws_id, "operador ocupado"))
-        elif (
-            station.state != AVAILABLE
-            or Expectation(PUBLISH_STATE, ws_id) in pending
-        ):
+        elif station.state != AVAILABLE or Expectation(PUBLISH_STATE, ws_id) in pending:
             response = bytes([ANS_WATERING, op_id, ws_id, STATION_UNAVAILABLE])
             producer.produce(T_OP_CONTROL, response, key)
             tell(WARNING, fmt_op_log(op_id, ws_id, "estación no disponible"))
@@ -741,8 +865,11 @@ def run_kafka(
             raise InsFmtError(raw, f"unknown state of {raw[1]}")
         ws_id, state = raw[1], raw[2]
         with ws_lock:
-            if ws_id in stations:
+            known = ws_id in stations
+            if known:
                 stations[ws_id].state = state
+        if known and state != DISCONNECTED:
+            seen("ws", ws_id)
         tell(OK, f"(kafka) estación {ws_id} -> {WS_STATE_NAMES[state]}")
         watchdog_queue.put(raw)
         ui_out.put(raw)
@@ -767,9 +894,19 @@ def run_kafka(
         ws_id = raw[1]
         name = raw[5:name_end].decode(errors="replace")
         with ws_lock:
-            stations[ws_id] = SimpleNamespace(
-                id=ws_id, x=raw[2], y=raw[3], name=name, state=state
+            taken = name_taken(stations, ws_id, name)
+            if not taken:
+                stations[ws_id] = SimpleNamespace(
+                    id=ws_id, x=raw[2], y=raw[3], name=name, state=state
+                )
+        if taken:
+            producer.produce(
+                T_WS_CONTROL, bytes([WS_LOGOUT_PLEASE, ws_id]), bytes([ws_id])
             )
+            tell(ERROR, f"(kafka) estación {ws_id}: el nombre '{name}' ya está en uso")
+            return
+        if state != DISCONNECTED:
+            seen("ws", ws_id)
         watchdog_queue.put(raw)
         ui_out.put(raw)
 
@@ -778,22 +915,34 @@ def run_kafka(
             raise InsFmtError(raw, expected_bytes=2)
         ws_id = raw[1]
         with ws_lock:
-            if ws_id in stations:
-                stations[ws_id].state = DISCONNECTED
-            else:
-                raise InsFmtError(
-                    raw,
-                    f"la estación {ws_id} inexistente se ha intentado desconectar, ignorando...",
-                )
-        tell(OK, f"(kafka) la estación {ws_id} se ha desconectado")
-        state_ins = bytes([PUBLISH_STATE, ws_id, DISCONNECTED])
-        watchdog_queue.put(state_ins)
-        ui_out.put(state_ins)
+            known = ws_id in stations
+        if not known:
+            raise InsFmtError(
+                raw,
+                f"la estación {ws_id} inexistente se ha intentado desconectar, ignorando...",
+            )
+        disconnect_station(ws_id, "se ha despedido")
 
     def on_ws_waterinfo(raw: bytes):
         if len(raw) != 4:
             raise InsFmtError(raw, expected_bytes=4)
-        # TODO: if station was not watering, deny everything and correct the system
+        ws_id = raw[1]
+        with ws_lock:
+            station = stations.get(ws_id)
+        if station is None:
+            raise InsFmtError(raw, f"la estación {ws_id} no existe")
+        state = station.state
+        seen("ws", ws_id)
+        if state != WATERING:
+            # The station and CENTRAL disagree: drop the report and ask the
+            # station for its real state, PUBLISH_STATE will fix CENTRAL
+            producer.produce(T_WS_CONTROL, bytes([ASK_BUSY, ws_id]), bytes([ws_id]))
+            tell(
+                ERROR,
+                f"(kafka) la estación {ws_id} informa de riego estando en "
+                + f"{WS_STATE_NAMES[state]}, preguntando su estado...",
+            )
+            return
         ui_out.put(raw)
 
     def on_op_iam(raw: bytes):
@@ -813,28 +962,80 @@ def run_kafka(
                 expected_bytes=len(raw) + 1,
             )
         op_id = raw[1]
+        name = raw[5:name_end].decode(errors="replace")
+        if name_taken(operators, op_id, name):
+            producer.produce(
+                T_OP_CONTROL, bytes([OP_LOGOUT_PLEASE, op_id]), bytes([op_id])
+            )
+            tell(ERROR, f"(kafka) operador {op_id}: el nombre '{name}' ya está en uso")
+            return
         operators[op_id] = SimpleNamespace(
             id=op_id,
             x=raw[2],
             y=raw[3],
-            name=raw[5:name_end].decode(errors="replace"),
+            name=name,
             cur_station=raw[-1],
         )
+        online_ops.add(op_id)
+        seen("op", op_id)
         watchdog_queue.put(raw)
         ui_out.put(raw)
 
     def on_op_goodbye(raw: bytes):
-        # TODO: add more checks to ensure correct behavior op exist? add conn state?
-        # TODO: add exclusive ui_instructions and render commands
-        tell(OK, f"(kafka) el operador {raw[1]} se ha desconectado")
-        ui_out.put(raw)
+        if len(raw) != 2:
+            raise InsFmtError(raw, expected_bytes=2)
+        op_id = raw[1]
+        if op_id not in operators:
+            raise InsFmtError(raw, f"el operador {op_id} no existe")
+        free_operator(op_id, "se ha despedido")
+
+    def on_ping_op(raw: bytes):
+        if len(raw) != 2:
+            raise InsFmtError(raw, expected_bytes=2)
+        op_id = raw[1]
+        if op_id not in online_ops:
+            raise InsFmtError(raw, f"el operador {op_id} no se ha anunciado")
+        seen("op", op_id)
+
+    def on_cur_station(raw: bytes):
+        if len(raw) != 2:
+            raise InsFmtError(raw, expected_bytes=2)
+        op_id = raw[1]
+        if op_id not in operators:
+            raise InsFmtError(raw, f"el operador {op_id} no existe")
+        if op_id in online_ops:
+            seen("op", op_id)
+        cur = operators[op_id].cur_station
+        producer.produce(
+            T_OP_CONTROL,
+            bytes([CUR_STATION, op_id, NO_STATION if cur is None else cur]),
+            bytes([op_id]),
+        )
+
+    ws_handlers: dict[int, Callable[[bytes], None]] = {
+        PUBLISH_STATE: on_ws_publish_state,
+        WS_I_AM: on_ws_iam,
+        WS_GOODBYE: on_ws_goodbye,
+        WS_WATERINFO: on_ws_waterinfo,
+    }
+    op_handlers: dict[int, Callable[[bytes], None]] = {
+        OP_I_AM: on_op_iam,
+        OP_GOODBYE: on_op_goodbye,
+        PING_OP: on_ping_op,
+        CUR_STATION: on_cur_station,
+    }
 
     consumer.subscribe(topics)
     tell(OK, f"(kafka) escuchando en {topics}@{kafka}")
+    # Roll call: whoever is already running must announce itself again
+    producer.produce(T_OP_CONTROL, bytes([OP_LS]))
+    producer.produce(T_WS_CONTROL, bytes([WS_LS]))
+    _ = producer.poll(0)
     try:
         while not shutdown_event.is_set():
             handle_ui()
             expire_pending()
+            heartbeat()
 
             msg = consumer.poll(0.2)
             if msg is None:
@@ -853,32 +1054,18 @@ def run_kafka(
                 if (e := Expectation.from_bytes(raw)) in pending:
                     # Answer the waiting party, the message is still routed below
                     pending.pop(e).execute(raw)
-                    # TODO: send ui_notification or acquire ui_out
                 if topic == T_WATERING_REQUESTS:
-                    if opcode == REQ_WATERING:
-                        on_request_watering(raw)
+                    if opcode != REQ_WATERING:
+                        raise InsFmtError(raw, f"instrucción desconocida en {topic}")
+                    on_request_watering(raw)
                 elif topic == T_WS_CHANNEL:
-                    if opcode == PUBLISH_STATE:
-                        on_ws_publish_state(raw)
-                    elif opcode == WS_I_AM:
-                        on_ws_iam(raw)
-                    elif opcode == WS_GOODBYE:
-                        on_ws_goodbye(raw)
-                    elif opcode == WS_WATERINFO and len(raw) == 4:
-                        on_ws_waterinfo(raw)
-                    else:
-                        raise InsFmtError(
-                            raw, f"instrucción desconocida en el topic {topic}: {raw!r}"
-                        )
-
+                    if opcode not in ws_handlers:
+                        raise InsFmtError(raw, f"instrucción desconocida en {topic}")
+                    ws_handlers[opcode](raw)
                 elif topic == T_OP_CHANNEL:
-                    if opcode == OP_I_AM:
-                        on_op_iam(raw)
-                    elif opcode == OP_GOODBYE and len(raw) == 2:
-                        on_op_goodbye(raw)
-                    else:
-                        tell(ERROR, f"(kafka) {topic}: instrucción inválida {raw!r}")
-                # TODO: add better control over ui_out
+                    if opcode not in op_handlers:
+                        raise InsFmtError(raw, f"instrucción desconocida en {topic}")
+                    op_handlers[opcode](raw)
                 _ = producer.poll(0)
             except InsFmtError as fmterr:
                 tell(ERROR, fmterr)
@@ -906,6 +1093,7 @@ def main(*args: str):
     db: sqlite3.Connection = getdb()
     tell(OK, "Conectado exitosamente con la base de datos")
 
+    reset_entities(db)
     stations, operators = load_entities(db)
     db.close()
     del db
