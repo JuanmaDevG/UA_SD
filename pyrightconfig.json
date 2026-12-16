@@ -1,10 +1,12 @@
 {
   "include": [
     "WM_Central",
+    "WM_Common",
     "WM_FO",
     "WM_WS"],
   "extraPaths": [
     "WM_Central",
+    "WM_Common",
     "WM_FO",
     "WM_WS"],
   "exclude": ["**/__pycache__"],

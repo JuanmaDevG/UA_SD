@@ -221,3 +221,5 @@ kafka/
 /.vs/UA_SD/FileContentIndex
 .vs/
 .kafka-data/
+
+*.pdf

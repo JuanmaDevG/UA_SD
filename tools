@@ -1,0 +1,165 @@
+#!/bin/bash
+# Development tools to run the whole system locally (no containers)
+# Use it in your terminal:
+# $ source ./devtools
+#
+# Commands (bash functions):
+#   kafka <start|stop>  - Local Kafka broker (needs Java 17+)
+#   wm_central          - CENTRAL, web panel on http://localhost:$WM_CENTRAL_HTTP
+#   wm_fo               - Field operator $WM_FO_ID
+#   wm_ws               - Station $WM_WS_ID: monitor (background) + engine (menu)
+#
+# Their parameters are environment variables. Change them for one run:
+#   $ WM_WS_ID=2 WM_WS_LOCATION="Central Park" wm_ws
+# or for the whole terminal:
+#   $ export WM_FO_FILE=services.txt
+
+# If I'm being executed, refuse, I must be sourced
+if [[ $BASH_SOURCE == ${0} ]]; then
+  printf "Don't execute me, do this instead:\n\$ source devtools\n"
+  chmod -x devtools
+  exit
+fi
+
+if [[ $BASH_SOURCE == */* ]]; then
+  PROJECT_DIR="$(realpath "${BASH_SOURCE%/*}")"
+else
+  PROJECT_DIR="$(realpath .)"
+fi
+
+# --- parameters (keep the values already set in the environment) -------------
+: "${KAFKA_VERSION:=4.3.1}"            # downloaded into ./kafka
+: "${WM_KAFKA:=localhost:9092}"        # broker for every module
+: "${WM_CENTRAL_PORT:=5000}"           # CENTRAL socket server for the monitors
+: "${WM_CENTRAL_HTTP:=8080}"           # CENTRAL web panel
+: "${LOG_DIR:=$PROJECT_DIR/.log}"      # CENTRAL database (wm.db)
+: "${WM_FO_ID:=1}"                     # operator id (1-255)
+: "${WM_FO_FILE:=}"                    # services file ("ws_id, seconds"), empty: menu
+: "${WM_WS_ID:=1}"                     # station id (1-255)
+: "${WM_WS_PORT:=}"                    # monitor <-> engine port, empty: 6000 + WM_WS_ID
+: "${WM_WS_LOCATION:=River Park}"      # registers the station, empty: only login
+: "${WM_WS_X:=40}"                     # station coordinates (0-255)
+: "${WM_WS_Y:=60}"
+export LOG_DIR
+
+# --- commands -------------------------------------------------------------------
+kafka() {
+  local K="$PROJECT_DIR/kafka"
+  local CONF="$K/config/wm.properties"
+  local DATA="$PROJECT_DIR/.kafka-data"
+
+  case "$1" in
+  start)
+    if [ ! -d "$K" ]; then
+      echo "kafka: not installed, run: source devtools"
+      return 1
+    fi
+    if ! command -v java >/dev/null; then
+      echo "kafka: Java 17+ is required (e.g. sudo apt install openjdk-17-jre-headless)"
+      return 1
+    fi
+    if pgrep -f -- "$CONF" >/dev/null; then
+      echo "kafka: already running"
+      return 0
+    fi
+    # same as the default KRaft config, but with the data inside the project
+    if [ ! -f "$CONF" ]; then
+      sed "s|^log.dirs=.*|log.dirs=$DATA|" "$K/config/server.properties" >"$CONF"
+    fi
+    if [ ! -d "$DATA" ]; then
+      "$K/bin/kafka-storage.sh" format --standalone \
+        -t "$("$K/bin/kafka-storage.sh" random-uuid)" -c "$CONF" >/dev/null || return 1
+    fi
+    "$K/bin/kafka-server-start.sh" -daemon "$CONF"
+
+    # wait until it accepts connections
+    local host="${WM_KAFKA%:*}" port="${WM_KAFKA##*:}" i
+    printf "kafka: starting on %s " "$WM_KAFKA"
+    for i in $(seq 60); do
+      if (exec 3<>"/dev/tcp/$host/$port") 2>/dev/null; then
+        echo "ready (logs in kafka/logs/server.log)"
+        return 0
+      fi
+      printf "."
+      sleep 0.5
+    done
+    echo "not answering, check kafka/logs/server.log"
+    return 1
+    ;;
+  stop)
+    if "$K/bin/kafka-server-stop.sh" >/dev/null 2>&1; then
+      echo "kafka: stopped"
+    else
+      echo "kafka: not running"
+    fi
+    ;;
+  *)
+    echo "kafka: usage: kafka <start|stop>"
+    return 1
+    ;;
+  esac
+}
+
+wm_central() {
+  python3 "$PROJECT_DIR/WM_Central/WM_Central.py" \
+    "$WM_CENTRAL_PORT" "$WM_KAFKA" "$WM_CENTRAL_HTTP"
+}
+
+wm_fo() {
+  local file=()
+  [ -n "$WM_FO_FILE" ] && file=("$WM_FO_FILE")
+  python3 "$PROJECT_DIR/WM_FO/WM_FO.py" "$WM_KAFKA" "$WM_FO_ID" "${file[@]}"
+}
+
+wm_ws() {
+  local port="${WM_WS_PORT:-$((6000 + WM_WS_ID))}"
+  local register=()
+  [ -n "$WM_WS_LOCATION" ] && register=("$WM_WS_LOCATION" "$WM_WS_X" "$WM_WS_Y")
+
+  # The monitor runs in the background: it ignores Ctrl+C and gets a SIGTERM
+  # (goodbye to CENTRAL) when the engine quits. If the monitor dies first
+  # (e.g. CENTRAL rejects it) the engine is stopped as well.
+  (
+    sub=$BASHPID
+    {
+      trap '' INT
+      python3 "$PROJECT_DIR/WM_WS/WM_WS_M.py" \
+        "$port" "localhost:$WM_CENTRAL_PORT" "$WM_WS_ID" "${register[@]}" </dev/null
+      pkill -TERM -P "$sub" -f WM_WS_E.py && echo "wm_ws: the monitor has stopped, stopping the engine"
+    } &
+    monitor=$!
+    trap : INT # Ctrl+C: let the engine say goodbye before stopping the monitor
+    trap 'pkill -TERM -P "$monitor" -f WM_WS_M.py; wait "$monitor" 2>/dev/null' EXIT
+    python3 "$PROJECT_DIR/WM_WS/WM_WS_E.py" "$WM_KAFKA" "localhost:$port"
+    : # keeps bash from exec'ing the engine, so the trap runs
+  )
+}
+
+# --- environment: py virtual environment and kafka binaries -------------------
+if [ ! -d "$PROJECT_DIR/.venv" ]; then
+  echo "devtools: making the py virtual environment..."
+  python3 -m venv "$PROJECT_DIR/.venv" &&
+    "$PROJECT_DIR/.venv/bin/pip" install -r "$PROJECT_DIR/requirements.txt"
+fi
+
+if [ ! -d "$PROJECT_DIR/kafka" ]; then
+  echo "devtools: downloading kafka ${KAFKA_VERSION}..."
+  # archive.apache.org keeps every release (dlcdn only keeps the latest ones)
+  if curl -fL "https://archive.apache.org/dist/kafka/${KAFKA_VERSION}/kafka_2.13-${KAFKA_VERSION}.tgz" \
+    -o "$PROJECT_DIR/kafka.tgz"; then
+    mkdir "$PROJECT_DIR/kafka"
+    tar -xzf "$PROJECT_DIR/kafka.tgz" -C "$PROJECT_DIR/kafka" --strip-components=1
+  else
+    echo "devtools: kafka download failed (check KAFKA_VERSION=${KAFKA_VERSION})"
+  fi
+  rm -f "$PROJECT_DIR/kafka.tgz"
+fi
+
+source "$PROJECT_DIR/.venv/bin/activate"
+
+cat <<EOT
+devtools: kafka <start|stop> | wm_central | wm_fo | wm_ws
+  WM_KAFKA=$WM_KAFKA WM_CENTRAL_PORT=$WM_CENTRAL_PORT WM_CENTRAL_HTTP=$WM_CENTRAL_HTTP
+  WM_FO_ID=$WM_FO_ID WM_FO_FILE=$WM_FO_FILE
+  WM_WS_ID=$WM_WS_ID WM_WS_PORT=${WM_WS_PORT:-<6000+WM_WS_ID>} WM_WS_LOCATION="$WM_WS_LOCATION" WM_WS_X=$WM_WS_X WM_WS_Y=$WM_WS_Y
+EOT
