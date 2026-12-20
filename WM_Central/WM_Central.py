@@ -24,7 +24,7 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 from queue import Queue  # , Empty
-from typing import ClassVar, Self, override
+from typing import ClassVar, Self, cast, override
 
 from confluent_kafka import Consumer, KafkaException, Producer
 from confluent_kafka.admin import AdminClient
@@ -51,62 +51,86 @@ UI_PORT = 8080
 UI_SRC = Path(__file__).resolve().parent / "web"
 
 
-X_MIN = Y_MIN = 0.05
-X_MAX = Y_MAX = 0.95
-DB_SCHEMA = f"""
-CREATE TABLE IF NOT EXISTS entities (
-    id INTEGER PRIMARY KEY,
-    x REAL NOT NULL CHECK (x BETWEEN {X_MIN} AND {X_MAX}),
-    y REAL NOT NULL CHECK (x BETWEEN {Y_MIN} AND {Y_MAX}),
-    name TEXT UNIQUE NOT NULL,
-);
-
-CREATE TABLE IF NOT EXISTS field_operators (
-    id INTEGER UNIQUE,
-    op_id INTEGER REFERENCES(entities),
-    current_ws INTEGER DEFAULT NULL REFERENCES stations(id),
-    PRIMARY KEY (id, entity)
-);
-
-CREATE TABLE IF NOT EXISTS watering_stations (
-    id INTEGER UNIQUE,
-    ws_id INTEGER REFERENCES(ENTITIES),
-    accum REAL NOT NULL DEFAULT 0,
-    PRIMARY KEY (id, entity)
-);
-"""
-
-
 class Entity:
-    next_id: ClassVar[int] = 1
+    MIN_X: float = 0.05
+    MAX_X: float = 0.95
+    MIN_Y: float = 0.05
+    MAX_Y: float = 0.95
 
-    def __init__(self, x: float, y: float, name: str):
-        self.guid: int
+    table_name: str = "entities"
+    base_attrs: ClassVar[set[str]] = {"guid", "x", "y", "name"}
+
+    def __init__(self, guid: int, x: float, y: float, name: str):
+        self.guid: int = guid  # GLOBALLY UNIQUE IDENTIFIER
         self.x: float = x
         self.y: float = y
         self.name: str = name
 
     @staticmethod
-    def spawn_tuple(name: str) -> tuple[float, float, str]:
-        return (random.uniform(X_MIN, X_MAX), random.uniform(Y_MIN, Y_MAX), name)
+    def randomloc() -> tuple[float, float]:
+        return (
+            random.uniform(Entity.MIN_X, Entity.MAX_X),
+            random.uniform(Entity.MIN_Y, Entity.MAX_Y),
+        )
+
+    @classmethod
+    def delete_query(cls, guid: int) -> str:
+        return f"DELETE FROM {cls.table_name} WHERE guid = {guid};"
+
+    @classmethod
+    def update_query(cls, tb_name: str, guid: int, **d: float | str) -> str:
+        base: dict[str, float | str] = {}
+        attrs: dict[str, float | str] = {}
+        for k, v in d:
+            if k in cls.base_attrs:
+                base[k] = v
+            else:
+                attrs[k] = v
+
+        return (  # update cls.table_name + tb_name
+            f"UPDATE {cls.table_name} SET " + ",".join([f"{k} = {v}" for k, v in base])
+        )
 
 
 # TODO: make a __str__ of every class
 class FieldOperator(Entity):
-    def __init__(self, x: float, y: float, name: str):
-        super().__init__(*Entity.spawn_tuple(name))
-        self.op_id: int | None = None
-        self.current_ws: int | None = None
+    type ExpectedRowType = tuple[int, float, float, str, int | None, int | None]
+    table_name: str = "field_operators"
 
-    def registered(self) -> bool:
-        return self.op_id is not None
+    def __init__(
+        self,
+        guid: int,
+        x: float,
+        y: float,
+        name: str,
+        op_id: int | None,
+        current_ws: int | None,
+    ):
+        super().__init__(guid, x, y, name)
+        self.op_id: int | None = op_id
+        self.current_ws: int | None = current_ws
 
-    @staticmethod
-    def spawn(name: str) -> FieldOperator:
-        return FieldOperator(*Entity.spawn_tuple(name))
+    @classmethod
+    def table_query(cls, condition: str = "") -> str:
+        return (
+            f"SELECT (guid, x, y, name, op_id, current_ws) FROM {cls.table_name}, {super().table_name}"
+            + (f"WHERE {condition}" if condition else "")
+            + ";"
+        )
+
+    @classmethod
+    def guid_query(cls, guid: int) -> str:
+        return cls.table_query(f"guid = {guid}")
+
+    @classmethod
+    def row_factory(cls, _cursor: sqlite3.Cursor, row: tuple[object, ...]) -> Self:
+        return cls(*cast(FieldOperator.ExpectedRowType, row))
 
 
 class WateringStation(Entity):
+    type ExpectedRowType = tuple[int, float, float, str, float, int]
+    table_name: str = "watering_stations"
+
     # State information
     disconnected: int = 0
     available: int = 1
@@ -114,23 +138,64 @@ class WateringStation(Entity):
     leak: int = 3
     out_of_service: int = 4
 
-    def __init__(self, x: float, y: float, name: str):
-        super().__init__(x, y, name)
+    def __init__(
+        self,
+        guid: int,
+        x: float,
+        y: float,
+        name: str,
+        accum: float = 0.0,
+        state: int = 0,
+    ):
+        super().__init__(guid, x, y, name)
         self.ws_id: int | None = None
         self.lpm: float = 0.0  # liters per minute
-        self.accum: float = 0.0  # accumulated liters
-        self.state: int = WateringStation.disconnected
+        self.accum: float = accum  # accumulated liters
+        self.state: int = state
 
-    def registered(self) -> bool:
-        return self.ws_id is not None
+    @classmethod
+    def table_query(cls, condition: str = "") -> str:
+        return (
+            f"SELECT (guid, x, y, name, accum, state) FROM {cls.table_name}, {super().table_name}"
+            + (f"WHERE {condition}" if condition else "")
+            + ";"
+        )
 
-    @staticmethod
-    def spawn(name: str) -> WateringStation:
-        return WateringStation(*Entity.spawn_tuple(name))
+    @classmethod
+    def guid_query(cls, guid: int) -> str:
+        return cls.table_query(f"guid = {guid}")
+
+    @classmethod
+    def row_factory(cls, _cursor: sqlite3.Cursor, row: tuple[object, ...]) -> Self:
+        return cls(*cast(WateringStation.ExpectedRowType, row))
 
 
 class DB:
     type ValidEntity = FieldOperator | WateringStation
+
+    SCHEMA: str = f"""
+    CREATE TABLE IF NOT EXISTS {Entity.table_name} (
+        guid INTEGER PRIMARY KEY,
+        x REAL NOT NULL CHECK (x BETWEEN {Entity.MIN_X} AND {Entity.MAX_X}),
+        y REAL NOT NULL CHECK (y BETWEEN {Entity.MIN_Y} AND {Entity.MAX_Y}),
+        name TEXT UNIQUE NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS {FieldOperator.table_name} (
+        guid INTEGER UNIQUE,
+        op_id INTEGER REFERENCES(entities),
+        current_ws INTEGER DEFAULT NULL REFERENCES {WateringStation.table_name}(guid),
+        PRIMARY KEY (guid, op_id)
+    );
+
+    CREATE TABLE IF NOT EXISTS {WateringStation.table_name} (
+        guid INTEGER UNIQUE,
+        ws_id INTEGER REFERENCES({Entity.table_name}),
+        accum REAL NOT NULL DEFAULT 0,
+        state INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (guid, ws_id)
+    );
+    """
 
     TABLE_NAMES: ClassVar[dict[type, str]] = {
         FieldOperator: "field_operators",
@@ -150,15 +215,18 @@ class DB:
         db_loc /= "wm.db"
         self.conn: sqlite3.Connection = sqlite3.Connection(db_loc)
         _ = self.conn.execute("PRAGMA foreign_keys = ON;")
+        _ = self.conn.executescript(DB.SCHEMA)
 
-        for id, name in enumerate(DB.OPERATORS, start=1):
-            _ = self.conn.execute(
-                "INSERT OR IGNORE INTO entities (id, x, y, name) values (?,?,?,?)",
-                (id, *Entity.spawn_tuple(name)),
-            )
+        for op_id, name in enumerate(DB.OPERATORS, start=1):
+            guid = self.conn.execute(
+                "INSERT OR IGNORE INTO entities (x, y, name) values (?,?,?)",
+                (*Entity.randomloc(), name),
+            ).lastrowid
+            if guid is None:
+                continue  # Entity did exist
             _ = self.conn.execute(
                 "INSERT OR IGNORE INTO field_operators (id, op_id) values (?,?)",
-                (id, id),
+                (guid, op_id),
             )
         self.conn.commit()
 
@@ -173,22 +241,26 @@ class DB:
         self.conn.commit()
         self.conn.close()
 
-    def table[ValidType: ValidEntity](
-        self, entype: type[ValidType]
-    ) -> dict[int, ValidType]:
-        return {
-            1: entype(1, 2, "Jean")
-        }  # TODO: retrieve a full table (use row_factory instead of just Row)
+    def table[EnType: ValidEntity](self, entype: type[EnType]) -> dict[int, EnType]:
+        self.conn.row_factory = (
+            entype.row_factory
+        )  # TODO: cada entidad va a tener un row_factory, punto
+        cursor = self.conn.execute(entype.table_query())
+        return {en.guid: en for en in cursor}
 
-    def get(self, guid: int | str) -> ValidEntity | None:
-        pass
+    def entity[EnType: ValidEntity](
+        self, guid: int, entype: type[EnType]
+    ) -> EnType | None:
+        self.conn.row_factory = entype.row_factory
+        cursor = self.conn.execute(entype.guid_query(guid))
+        return cursor.fetchone()
 
     def update(self, entity: ValidEntity):
         pass
 
-    def create(self, entype: type, name: str) -> bool:
+    def create[EnType: ValidEntity](self, entype: type[EnType], name: str) -> EnType:
         cursor = self.conn.execute(
-            "INSERT OR IGNORE INTO entities (x, y, name) values (?,?,?,?);",
+            f"INSERT OR IGNORE INTO {Entity.table_name} (x, y, name) values (?,?,?,?);",
             Entity.spawn_tuple(name),
         )
         if cursor.lastrowid is None:
@@ -199,7 +271,6 @@ class DB:
         _ = self.conn.execute(
             f"INSERT OR IGNORE INTO {tname} (id) values (?)", (en_id,)
         )
-        return True
 
 
 # Seconds that CENTRAL waits for a station to answer a WATERING_ASSIGN
