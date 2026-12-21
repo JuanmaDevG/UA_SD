@@ -58,7 +58,6 @@ class Entity:
     MAX_Y: float = 0.95
 
     table_name: str = "entities"
-    base_attrs: ClassVar[set[str]] = {"guid", "x", "y", "name"}
 
     def __init__(self, guid: int, x: float, y: float, name: str):
         self.guid: int = guid  # GLOBALLY UNIQUE IDENTIFIER
@@ -66,29 +65,11 @@ class Entity:
         self.y: float = y
         self.name: str = name
 
-    @staticmethod
-    def randomloc() -> tuple[float, float]:
+    @classmethod
+    def randomloc(cls) -> tuple[float, float]:
         return (
-            random.uniform(Entity.MIN_X, Entity.MAX_X),
-            random.uniform(Entity.MIN_Y, Entity.MAX_Y),
-        )
-
-    @classmethod
-    def delete_query(cls, guid: int) -> str:
-        return f"DELETE FROM {cls.table_name} WHERE guid = {guid};"
-
-    @classmethod
-    def update_query(cls, tb_name: str, guid: int, **d: float | str) -> str:
-        base: dict[str, float | str] = {}
-        attrs: dict[str, float | str] = {}
-        for k, v in d:
-            if k in cls.base_attrs:
-                base[k] = v
-            else:
-                attrs[k] = v
-
-        return (  # update cls.table_name + tb_name
-            f"UPDATE {cls.table_name} SET " + ",".join([f"{k} = {v}" for k, v in base])
+            random.uniform(cls.MIN_X, cls.MAX_X),
+            random.uniform(cls.MIN_Y, cls.MAX_Y),
         )
 
 
@@ -109,18 +90,6 @@ class FieldOperator(Entity):
         super().__init__(guid, x, y, name)
         self.op_id: int | None = op_id
         self.current_ws: int | None = current_ws
-
-    @classmethod
-    def table_query(cls, condition: str = "") -> str:
-        return (
-            f"SELECT (guid, x, y, name, op_id, current_ws) FROM {cls.table_name}, {super().table_name}"
-            + (f"WHERE {condition}" if condition else "")
-            + ";"
-        )
-
-    @classmethod
-    def guid_query(cls, guid: int) -> str:
-        return cls.table_query(f"guid = {guid}")
 
     @classmethod
     def row_factory(cls, _cursor: sqlite3.Cursor, row: tuple[object, ...]) -> Self:
@@ -152,18 +121,6 @@ class WateringStation(Entity):
         self.lpm: float = 0.0  # liters per minute
         self.accum: float = accum  # accumulated liters
         self.state: int = state
-
-    @classmethod
-    def table_query(cls, condition: str = "") -> str:
-        return (
-            f"SELECT (guid, x, y, name, accum, state) FROM {cls.table_name}, {super().table_name}"
-            + (f"WHERE {condition}" if condition else "")
-            + ";"
-        )
-
-    @classmethod
-    def guid_query(cls, guid: int) -> str:
-        return cls.table_query(f"guid = {guid}")
 
     @classmethod
     def row_factory(cls, _cursor: sqlite3.Cursor, row: tuple[object, ...]) -> Self:
@@ -241,11 +198,10 @@ class DB:
         self.conn.commit()
         self.conn.close()
 
+    # TODO: never overabstract, this DB will not grow too much
     def table[EnType: ValidEntity](self, entype: type[EnType]) -> dict[int, EnType]:
-        self.conn.row_factory = (
-            entype.row_factory
-        )  # TODO: cada entidad va a tener un row_factory, punto
-        cursor = self.conn.execute(entype.table_query())
+        self.conn.row_factory = entype.row_factory
+        cursor = self.conn.execute("")
         return {en.guid: en for en in cursor}
 
     def entity[EnType: ValidEntity](
@@ -259,18 +215,7 @@ class DB:
         pass
 
     def create[EnType: ValidEntity](self, entype: type[EnType], name: str) -> EnType:
-        cursor = self.conn.execute(
-            f"INSERT OR IGNORE INTO {Entity.table_name} (x, y, name) values (?,?,?,?);",
-            Entity.spawn_tuple(name),
-        )
-        if cursor.lastrowid is None:
-            return False
-        en_id: int = cursor.lastrowid
-        tname = DB.TABLE_NAMES[entype]
-        # Insert specific entity with given general entity id
-        _ = self.conn.execute(
-            f"INSERT OR IGNORE INTO {tname} (id) values (?)", (en_id,)
-        )
+        pass
 
 
 # Seconds that CENTRAL waits for a station to answer a WATERING_ASSIGN
