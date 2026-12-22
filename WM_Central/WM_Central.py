@@ -97,7 +97,7 @@ class FieldOperator(Entity):
 
 
 class WateringStation(Entity):
-    type ExpectedRowType = tuple[int, float, float, str, float, int]
+    type ExpectedRowType = tuple[int, float, float, str, float, int, int | None]
     table_name: str = "watering_stations"
 
     # State information
@@ -115,10 +115,11 @@ class WateringStation(Entity):
         name: str,
         accum: float = 0.0,
         state: int = 0,
+        ws_id: int | None = None,
     ):
         super().__init__(guid, x, y, name)
-        self.ws_id: int | None = None
-        self.lpm: float = 0.0  # liters per minute
+        self.ws_id: int | None = ws_id
+        self.lpm: float = 0.0  # liters per minute (runtime only, not persisted)
         self.accum: float = accum  # accumulated liters
         self.state: int = state
 
@@ -130,6 +131,8 @@ class WateringStation(Entity):
 class DB:
     type ValidEntity = FieldOperator | WateringStation
 
+    # Subtype tables share the entity's guid (1:1 with entities).
+    # op_id / ws_id are per-type sequential ids.
     SCHEMA: str = f"""
     CREATE TABLE IF NOT EXISTS {Entity.table_name} (
         guid INTEGER PRIMARY KEY,
@@ -138,30 +141,42 @@ class DB:
         name TEXT UNIQUE NOT NULL
     );
 
-    CREATE TABLE IF NOT EXISTS {FieldOperator.table_name} (
-        guid INTEGER UNIQUE,
-        op_id INTEGER REFERENCES(entities),
-        current_ws INTEGER DEFAULT NULL REFERENCES {WateringStation.table_name}(guid),
-        PRIMARY KEY (guid, op_id)
+    CREATE TABLE IF NOT EXISTS {WateringStation.table_name} (
+        guid INTEGER PRIMARY KEY
+            REFERENCES {Entity.table_name}(guid) ON DELETE CASCADE,
+        ws_id INTEGER UNIQUE NOT NULL,
+        accum REAL NOT NULL DEFAULT 0,
+        state INTEGER NOT NULL DEFAULT 0
     );
 
-    CREATE TABLE IF NOT EXISTS {WateringStation.table_name} (
-        guid INTEGER UNIQUE,
-        ws_id INTEGER REFERENCES({Entity.table_name}),
-        accum REAL NOT NULL DEFAULT 0,
-        state INTEGER NOT NULL DEFAULT 0,
-        PRIMARY KEY (guid, ws_id)
+    CREATE TABLE IF NOT EXISTS {FieldOperator.table_name} (
+        guid INTEGER PRIMARY KEY
+            REFERENCES {Entity.table_name}(guid) ON DELETE CASCADE,
+        op_id INTEGER UNIQUE NOT NULL,
+        current_ws INTEGER DEFAULT NULL
+            REFERENCES {WateringStation.table_name}(guid) ON DELETE SET NULL
     );
     """
 
-    TABLE_NAMES: ClassVar[dict[type, str]] = {
-        FieldOperator: "field_operators",
-        WateringStation: "watering_stations",
+    # Column order must match each class's ExpectedRowType
+    SELECTS: ClassVar[dict[type, str]] = {
+        FieldOperator: f"""
+            SELECT e.guid, e.x, e.y, e.name, f.op_id, f.current_ws
+            FROM {Entity.table_name} e
+            JOIN {FieldOperator.table_name} f USING (guid)
+        """,
+        WateringStation: f"""
+            SELECT e.guid, e.x, e.y, e.name, w.accum, w.state, w.ws_id
+            FROM {Entity.table_name} e
+            JOIN {WateringStation.table_name} w USING (guid)
+        """,
     }
     LOCATIONS: ClassVar[list[str]] = ["DOCKER_VOLUME", "LOG_DIR"]
     OPERATORS: ClassVar[list[str]] = ["Jeffrey", "Donald", "Charlie", "Kanye"]
 
     def __init__(self):
+        self.conn: sqlite3.Connection
+
         db_loc: Path = Path(__file__).parent.parent / ".log"
         for var in DB.LOCATIONS:
             loc = os.environ.get(var)
@@ -170,52 +185,98 @@ class DB:
                 break
         db_loc.mkdir(0o700, parents=True, exist_ok=True)
         db_loc /= "wm.db"
-        self.conn: sqlite3.Connection = sqlite3.Connection(db_loc)
+        self.conn = sqlite3.connect(db_loc)
         _ = self.conn.execute("PRAGMA foreign_keys = ON;")
         _ = self.conn.executescript(DB.SCHEMA)
 
-        for op_id, name in enumerate(DB.OPERATORS, start=1):
-            guid = self.conn.execute(
-                "INSERT OR IGNORE INTO entities (x, y, name) values (?,?,?)",
-                (*Entity.randomloc(), name),
-            ).lastrowid
-            if guid is None:
-                continue  # Entity did exist
-            _ = self.conn.execute(
-                "INSERT OR IGNORE INTO field_operators (id, op_id) values (?,?)",
-                (guid, op_id),
-            )
+        existing = {
+            name
+            for (name,) in self.conn.execute(f"SELECT name FROM {Entity.table_name}")
+        }
+        for guid, name in enumerate(DB.OPERATORS, 1):
+            if name not in existing:
+                _ = self.create(FieldOperator, name, guid)
         self.conn.commit()
 
     def __enter__(self) -> Self:
         return self
 
     def __exit__(self, *_exc: object):
-        self.conn.commit()
         self.conn.close()
 
     def __del__(self):
-        self.conn.commit()
         self.conn.close()
 
-    # TODO: never overabstract, this DB will not grow too much
+    def _cursor(self, entype: type[ValidEntity] | None = None) -> sqlite3.Cursor:
+        cur = self.conn.cursor()
+        if entype is not None:
+            cur.row_factory = entype.row_factory
+        return cur
+
     def table[EnType: ValidEntity](self, entype: type[EnType]) -> dict[int, EnType]:
-        self.conn.row_factory = entype.row_factory
-        cursor = self.conn.execute("")
+        cursor = self._cursor(entype).execute(DB.SELECTS[entype])
         return {en.guid: en for en in cursor}
 
     def entity[EnType: ValidEntity](
         self, guid: int, entype: type[EnType]
     ) -> EnType | None:
-        self.conn.row_factory = entype.row_factory
-        cursor = self.conn.execute(entype.guid_query(guid))
+        cursor = self._cursor(entype).execute(
+            DB.SELECTS[entype] + " WHERE e.guid = ?", (guid,)
+        )
         return cursor.fetchone()
 
     def update(self, entity: ValidEntity):
-        pass
+        with self.conn:  # one transaction: commit on success, rollback on error
+            cur = self._cursor()
+            _ = cur.execute(
+                f"UPDATE {Entity.table_name} SET x = ?, y = ?, name = ? WHERE guid = ?",
+                (entity.x, entity.y, entity.name, entity.guid),
+            )
+            if cur.rowcount == 0:
+                raise KeyError(f"no entity with guid {entity.guid}")
 
-    def create[EnType: ValidEntity](self, entype: type[EnType], name: str) -> EnType:
-        pass
+            match entity:
+                case FieldOperator():
+                    _ = cur.execute(
+                        f"""UPDATE {FieldOperator.table_name}
+                            SET op_id = ?, current_ws = ? WHERE guid = ?""",
+                        (entity.op_id, entity.current_ws, entity.guid),
+                    )
+                case WateringStation():
+                    _ = cur.execute(
+                        f"""UPDATE {WateringStation.table_name}
+                            SET ws_id = ?, accum = ?, state = ? WHERE guid = ?""",
+                        (entity.ws_id, entity.accum, entity.state, entity.guid),
+                    )
+            if cur.rowcount == 0:
+                raise KeyError(f"guid {entity.guid} is not a {type(entity).__name__}")
+
+    def create[EnType: ValidEntity](
+        self, entype: type[EnType], name: str, guid: int | None = None
+    ) -> EnType:
+        id_col: str = "op_id" if entype is FieldOperator else "ws_id"
+        table = entype.table_name
+        with self.conn:  # every change is commited
+            cur = self._cursor()
+            if guid is None:
+                guid = cur.execute(
+                    f"INSERT INTO {Entity.table_name} (x, y, name) VALUES (?, ?, ?)",
+                    (*Entity.randomloc(), name),
+                ).lastrowid
+            else:
+                _ = cur.execute(
+                    f"INSERT INTO {Entity.table_name} (guid, x, y, name) VALUES (?, ?, ?, ?)",
+                    (guid, *Entity.randomloc(), name),
+                )
+            _ = cur.execute(
+                f"""INSERT INTO {table} (guid, {id_col})
+                    VALUES (?, (SELECT COALESCE(MAX({id_col}), 0) + 1 FROM {table}))""",
+                (guid,),
+            )
+        assert guid is not None
+        created = self.entity(guid, entype)
+        assert created is not None
+        return created
 
 
 # Seconds that CENTRAL waits for a station to answer a WATERING_ASSIGN

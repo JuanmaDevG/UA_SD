@@ -1,12 +1,11 @@
 #!/bin/env python3
 
+import ast
 import sys
 import unittest
-from pathlib import Path
-import ast
 from difflib import get_close_matches
 from importlib import import_module
-
+from pathlib import Path
 
 TEST_DIR = Path(__file__).parent / "tests"
 
@@ -20,7 +19,7 @@ Arguments:
 """
 
 
-def class_names(directory):
+def class_names(directory: str):
     return [
         node.name
         for py in Path(directory).rglob("*.py")
@@ -30,10 +29,10 @@ def class_names(directory):
     ]
 
 
-def test_cases(directory) -> dict[str, type[unittest.TestCase]]:
+def test_cases(directory: str) -> dict[str, type[unittest.TestCase]]:
     """Every TestCase class defined in the test modules, by name"""
     root = Path(directory).resolve()
-    cases = {}
+    cases: dict[str, type[unittest.TestCase]] = {}
     for py in root.rglob("*.py"):
         if py.name == "__init__.py":
             continue
@@ -41,7 +40,9 @@ def test_cases(directory) -> dict[str, type[unittest.TestCase]]:
         names = [n.name for n in tree.body if isinstance(n, ast.ClassDef)]
         if not names:
             continue
-        module = import_module(".".join(py.with_suffix("").relative_to(root.parent).parts))
+        module = import_module(
+            ".".join(py.with_suffix("").relative_to(root.parent).parts)
+        )
         for name in names:
             cls = getattr(module, name)
             if isinstance(cls, type) and issubclass(cls, unittest.TestCase):
@@ -49,7 +50,7 @@ def test_cases(directory) -> dict[str, type[unittest.TestCase]]:
     return cases
 
 
-def run_similar_tests(directory, query):
+def run_similar_tests(directory: str, query: str):
     cases = test_cases(directory)
 
     # An exact name runs only that test case
@@ -66,11 +67,14 @@ def run_similar_tests(directory, query):
     for name in matches:
         suite.addTests(loader.loadTestsFromTestCase(cases[name]))
 
-    unittest.TextTestRunner(verbosity=2, buffer=True, failfast=True).run(suite)
+    _ = unittest.TextTestRunner(verbosity=2, buffer=True, failfast=True).run(suite)
 
 
 def add_all_test_cases(
-    directory: Path | str, suite: unittest.TestSuite, *, package_root=None
+    directory: Path | str,
+    suite: unittest.TestSuite,
+    *,
+    package_root: Path | None = None,
 ):
     root = Path(directory).resolve()
     base = Path(package_root).resolve() if package_root else root
@@ -106,4 +110,4 @@ if __name__ == "__main__":
 
     suite = unittest.TestSuite()
     add_all_test_cases(TEST_DIR, suite, package_root=TEST_DIR.parent)
-    unittest.TextTestRunner(verbosity=2, buffer=True, failfast=True).run(suite)
+    _ = unittest.TextTestRunner(verbosity=2, buffer=True, failfast=True).run(suite)
