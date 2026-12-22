@@ -51,18 +51,15 @@ class TestParams(unittest.TestCase):
         )
 
     def test_05_correctparams(self):
-        DEFAULT_HTTP_PORT = 3000
         self.assertEqual(
             get_netparams(("2000", "localhost:3000")),
-            (2000, "localhost:3000", DEFAULT_HTTP_PORT),
+            (2000, "localhost:3000", UI_PORT),
         )
         self.assertEqual(
             get_netparams(("2000", "localhost:3000", "9000")),
             (2000, "localhost:3000", 9000),
         )
-        self.assertEqual(
-            get_netparams(("here",)), (5000, "localhost:8000", DEFAULT_HTTP_PORT)
-        )
+        self.assertEqual(get_netparams(("here",)), (5000, "localhost:8000", UI_PORT))
 
     def test_06_port_env_var(self):
         # Railway tells the public HTTP port with $PORT
@@ -119,9 +116,13 @@ class TestDBIntegrity(unittest.TestCase):
         fo_guid = self.db.create(FieldOperator, "Jean").guid
         ws_guid = self.db.create(WateringStation, "New Jerk").guid
         fo = self.db.entity(fo_guid, FieldOperator)
+        assert fo is not None
         self.assertIsNotNone(fo)
         ws = self.db.entity(ws_guid, WateringStation)
         self.assertIsNotNone(ws)
+
+    def test_06_crud(self):
+        pass
 
     @override
     @classmethod
@@ -137,7 +138,7 @@ class TestDBIntegrity(unittest.TestCase):
 
     @override
     def tearDown(self):
-        self.db.conn.close()
+        pass
 
     def check_datadefaults(self):
         assert self.db.conn is not None
@@ -148,7 +149,9 @@ class TestDBIntegrity(unittest.TestCase):
         for guid, name in enumerate(DB.OPERATORS, 1):
             ops[guid] = (guid, name, None)
 
+        print(ops)
         for op in cursor.fetchall():
+            print(op)
             self.assertTrue(op[0] in ops)
             self.assertEqual(op, ops[op[0]])
 
@@ -166,5 +169,6 @@ class TestDBIntegrity(unittest.TestCase):
     @override
     @classmethod
     def tearDownClass(cls) -> None:
+        shutil.rmtree(LOG_DIR, ignore_errors=True)
         shutil.rmtree(DOCKER_VOLUME, ignore_errors=True)
         shutil.rmtree(ENV_LOG_DIR, ignore_errors=True)
