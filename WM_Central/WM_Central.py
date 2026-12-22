@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import os
 import random
+import socket
 import sqlite3
 import sys
 import threading
@@ -334,19 +335,16 @@ def get_netparams(args: tuple[str, ...]) -> tuple[int, str, int]:
 # --- station monitors (sockets) ------------------------------------------------
 # TODO: fn ws_login
 # TODO: fn ws_register
-# TODO: fn login_server (login_port, DB, shutdown: threading.Event) accesses DB, maybe asyncio
+# TODO: fn login_server (login_port, shutdown: threading.Event) accesses DB, maybe asyncio
 #   srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
 #   srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 #   srv.bind(("0.0.0.0", login_port))
 #   srv.listen(16)
 #   srv.settimeout(0.3)
-# TODO: fn watchdog (q: Queue, shudtown: threading.Event)
-#   db = DB()
-#   _ = db.conn.execute("PRAGMA journal_mode=EXCLUSIVE")
-#   _ = db.conn.execute("PRAGMA synchronous=NORMAL")
-#   _ = db.conn.execute("PRAGMA busy_timeout=5000")
-#   _ = db.conn.execute("BEGIN")
-# TODO: callbacks for the panel to be automatically updated
+# TODO: no watchdog, the logger updates the db, shows messages, and updates the UI with instructions
+#   - updates the db
+#   - shows messages
+#   - updates the UI (by sending instructions)
 # TODO: fn ui_server (events: Queue, shutdown: threading.Event)
 #   Uses BaseHTTPRequestHandler
 #   Opens the browser with a loading screen and the application
@@ -356,6 +354,42 @@ def get_netparams(args: tuple[str, ...]) -> tuple[int, str, int]:
 #
 # WARNING: the web updates must follow a clear interface as independent from the project as possible
 # WARNING: classes must manage their topics and return KafkaPackages ready to be sent
+
+
+# Figure out a way to abstract instruction parsing
+class Instruction:  # TODO: the format must not be a string
+    def __init__(
+        self,
+        opcode: int,
+        parser: Callable[[bytes], tuple[object, ...]],
+        min_length: int = 0,
+        max_length: int = 0,
+    ) -> None:
+        self.min_length: int = min_length
+        self.max_length: int = max_length
+
+
+class InstructionSet:
+    def __init__(self) -> None:
+        pass
+
+
+def login_server(login_port: int, shutdown: threading.Event):
+    db = DB()
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("0.0.0.0", login_port))
+    srv.listen(16)
+    srv.settimeout(0.3)
+
+    while not shutdown.is_set():
+        try:
+            client, addr = srv.accept()
+        except TimeoutError:
+            continue
+
+        buf = client.recv(50)
+        # TODO: on accept, single threaded validation, read instruction
 
 
 # TODO: this template code is an asynchronous masterpiece, use for everything in this architecture
