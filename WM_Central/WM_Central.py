@@ -356,22 +356,76 @@ def get_netparams(args: tuple[str, ...]) -> tuple[int, str, int]:
 # WARNING: classes must manage their topics and return KafkaPackages ready to be sent
 
 
-# Figure out a way to abstract instruction parsing
-class Instruction:  # TODO: the format must not be a string
+class InsFmtError(Exception):
+    def __init__(
+        self, i: bytes, msg: str = "instrucción inexistente", fmt: str = ""
+    ) -> None:
+        if fmt:
+            fmt = f", se esperaba: {fmt}"
+        super().__init__(f"(opcode: {i[0]}) {msg}{fmt}")
+
+
+class InsInfo:
+    type CheckerCallback = Callable[[bytes], None]
+    type SlotType = int | float | str
+    type UnpackCall = Callable[[bytes, int, int], SlotType]
+    type InsFormat = tuple[UnpackCall, int, str]  # type, size, name
+
     def __init__(
         self,
-        opcode: int,
-        parser: Callable[[bytes], tuple[object, ...]],
-        min_length: int = 0,
-        max_length: int = 0,
+        format: tuple[InsFormat, ...],
+        min_bytes: int = 0,
+        max_bytes: int = MAX_INSTRUCTION_LENGTH,
     ) -> None:
-        self.min_length: int = min_length
-        self.max_length: int = max_length
+        self.format: tuple[InsInfo.InsFormat, ...] = format
+        self.min_bytes: int = min_bytes
+        self.max_bytes: int = max_bytes if max_bytes else cast(int, float("inf"))
+
+    def check(self, i: bytes):
+        if len(i) < self.min_bytes:
+            raise InsFmtError(
+                i,
+                f"recibidos {len(i)} bytes y son mínimo {self.min_bytes}",
+                self.format_str(),
+            )
+        if len(i) > self.max_bytes:
+            raise InsFmtError(
+                i, f"recibidos {len(i)} bytes y son máximo {self.max_bytes}"
+            )
+
+    def format_str(self) -> str:
+        return ""  # TODO: format base string
+
+    @staticmethod
+    def unpack_int(i: bytes, cur_byte: int, unpack_size: int) -> int:
+        return 0  # TODO:
+
+    @staticmethod
+    def unpack_float(i: bytes, cur_byte: int, _unpack_size: int) -> float:
+        return 0  # TODO:
+
+    @staticmethod
+    def unpack_str(i: bytes, cur_byte: int, unpack_size: int) -> str:
+        return ""  # TODO:
+
+    def unpack(self, i: bytes) -> list[InsInfo.SlotType]:
+        result: list[InsInfo.SlotType] = []
+        cur_byte = 1  # skip opcode
+        for f in self.format:
+            result.append(f[0](i, cur_byte, f[1]))
+            cur_byte += f[1]
+        return result
 
 
-class InstructionSet:
-    def __init__(self) -> None:
-        pass
+# Instruction: min_bytes, max_bytes
+login_checks: dict[int, InsInfo] = {
+    REGISTER: InsInfo(
+        ((InsInfo.unpack_int, 1, "guid"), (InsInfo.unpack_float, 8, "x")),
+        19,  # TODO: min and max bytes can be inferrend by format
+        MAX_INSTRUCTION_LENGTH,
+    ),
+    LOGIN: InsInfo(((InsInfo.unpack_int, 1, "guid"),)),
+}
 
 
 def login_server(login_port: int, shutdown: threading.Event):
@@ -388,7 +442,13 @@ def login_server(login_port: int, shutdown: threading.Event):
         except TimeoutError:
             continue
 
-        buf = client.recv(50)
+        buf = client.recv(MAX_INSTRUCTION_LENGTH)
+
+        if not buf:
+            # Empty instruction ignored
+            client.close()
+            continue
+        # TODO: check the format and extract the instruction
         # TODO: on accept, single threaded validation, read instruction
 
 

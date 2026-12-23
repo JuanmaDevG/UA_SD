@@ -19,6 +19,8 @@ def stamp() -> str:
     return time.strftime("%H:%M:%S")
 
 
+MAX_INSTRUCTION_LENGTH = 256
+
 # TODO: make a fully featured logger (import logging) and get rid of reimplementations
 # Function make_logger returns a tell function with it's internal state
 
@@ -60,11 +62,10 @@ NACK = 0x03
 ACK = 0x04
 
 # WS_M <-> CENTRAL (socket): authentication, then one WS_HEALTH per second
-WS_REGISTER = 0x05  # [id, x, y, STX, name, ETX, state]
-WS_LOGIN = 0x06  # [id]
-SERVER_ACK_WS_LOGIN = 0x07  # [id, x, y, STX, name, ETX, state]
-SERVER_ACK_WS_REGISTER = 0x08  # [id]
-WS_HEALTH = 0x1D  # [ws_id, ACK | NACK] NACK: the engine is KO or silent
+REGISTER = 0x05  # [id, x, y, STX, name, ETX, state]
+LOGIN = 0x06  # [id]
+ACK_LOGIN = 0x07  # [id, x, y, STX, name, ETX, state]
+ACK_REGISTER = 0x08  # [id]
 
 # CENTRAL -> FO (T_OP_CONTROL)
 OP_PING = 0x09  # [op_id] heartbeat, answered with PING_OP
@@ -175,25 +176,3 @@ INSTRUCTION_FORMATS: dict[int, str] = {
     ACK: "ACK []",
     WS_REGISTER: "WS_REGISTER [id, x, y, STX, name, ETX, state]",
 }
-
-
-# --- instructions --------------------------------------------------------------
-class InsFmtError(Exception):
-    def __init__(
-        self, i: bytes, msg: str | Exception = "", expected_bytes: int | None = None
-    ) -> None:
-        self.instruction: bytes = i
-        self.msg: str = str(msg)
-        self.expected_bytes: int | None = expected_bytes
-        xb_msg: str = "tiene un formato de instrucción erróneo"
-        extra_info: str = ""
-        if expected_bytes:
-            xb_msg = f"esperaba {expected_bytes} bytes y tiene {len(i)} bytes"
-        if self.msg:
-            extra_info = ", " + self.msg
-        opcode = i[0] if i else None
-        self.format: str | None = (
-            INSTRUCTION_FORMATS.get(opcode) if opcode is not None else None
-        )
-        fmt_info = f" (formato: {self.format})" if self.format else " desconocido"
-        super().__init__(f"(opcode: {opcode}) {xb_msg}{extra_info}{fmt_info}")
