@@ -31,9 +31,10 @@ from confluent_kafka import Consumer, KafkaException, Producer
 from confluent_kafka.admin import AdminClient
 from confluent_kafka.cimpl import NewTopic
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "WM_Common"))
-from wm_helpers import *
-from wm_instructions import *
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib"))
+
+from helpers import *
+from instructions import *
 
 USAGE_MSG = """
 Usage:
@@ -280,24 +281,7 @@ class DB:
         return created
 
 
-# Seconds that CENTRAL waits for a station to answer a WATERING_ASSIGN
-PENDING_LIFETIME = 5.0
-# Watering requests older than this are dropped: the operator stopped waiting
-REQUEST_TTL = 15.0
-
-# Operators are pinged every HEARTBEAT_PERIOD seconds and dropped when nothing
-# is heard from them in HEARTBEAT_TIMEOUT
-HEARTBEAT_PERIOD = 5.0
-HEARTBEAT_TIMEOUT = 15.0
-
-# Monitors send WS_HEALTH every second: silent for HEALTH_TIMEOUT means gone
-HEALTH_TIMEOUT = 3.0
-# Time a monitor has to authenticate after connecting
-LOGIN_TIMEOUT = 3.0
-
-
-# TODO: make a fully functional logger with state using logging
-# TODO: remove and make logger with the logging lib
+# TODO: make a logger function that stores context (import logging?)
 
 
 # --- startup -----------------------------------------------------------------------
@@ -356,78 +340,6 @@ def get_netparams(args: tuple[str, ...]) -> tuple[int, str, int]:
 # WARNING: classes must manage their topics and return KafkaPackages ready to be sent
 
 
-class InsFmtError(Exception):
-    def __init__(
-        self, i: bytes, msg: str = "instrucción inexistente", fmt: str = ""
-    ) -> None:
-        if fmt:
-            fmt = f", se esperaba: {fmt}"
-        super().__init__(f"(opcode: {i[0]}) {msg}{fmt}")
-
-
-class InsInfo:
-    type CheckerCallback = Callable[[bytes], None]
-    type SlotType = int | float | str
-    type UnpackCall = Callable[[bytes, int, int], SlotType]
-    type InsFormat = tuple[UnpackCall, int, str]  # type, size, name
-
-    def __init__(
-        self,
-        format: tuple[InsFormat, ...],
-        min_bytes: int = 0,
-        max_bytes: int = MAX_INSTRUCTION_LENGTH,
-    ) -> None:
-        self.format: tuple[InsInfo.InsFormat, ...] = format
-        self.min_bytes: int = min_bytes
-        self.max_bytes: int = max_bytes if max_bytes else cast(int, float("inf"))
-
-    def check(self, i: bytes):
-        if len(i) < self.min_bytes:
-            raise InsFmtError(
-                i,
-                f"recibidos {len(i)} bytes y son mínimo {self.min_bytes}",
-                self.format_str(),
-            )
-        if len(i) > self.max_bytes:
-            raise InsFmtError(
-                i, f"recibidos {len(i)} bytes y son máximo {self.max_bytes}"
-            )
-
-    def format_str(self) -> str:
-        return ""  # TODO: format base string
-
-    @staticmethod
-    def unpack_int(i: bytes, cur_byte: int, unpack_size: int) -> int:
-        return 0  # TODO:
-
-    @staticmethod
-    def unpack_float(i: bytes, cur_byte: int, _unpack_size: int) -> float:
-        return 0  # TODO:
-
-    @staticmethod
-    def unpack_str(i: bytes, cur_byte: int, unpack_size: int) -> str:
-        return ""  # TODO:
-
-    def unpack(self, i: bytes) -> list[InsInfo.SlotType]:
-        result: list[InsInfo.SlotType] = []
-        cur_byte = 1  # skip opcode
-        for f in self.format:
-            result.append(f[0](i, cur_byte, f[1]))
-            cur_byte += f[1]
-        return result
-
-
-# Instruction: min_bytes, max_bytes
-login_checks: dict[int, InsInfo] = {
-    REGISTER: InsInfo(
-        ((InsInfo.unpack_int, 1, "guid"), (InsInfo.unpack_float, 8, "x")),
-        19,  # TODO: min and max bytes can be inferrend by format
-        MAX_INSTRUCTION_LENGTH,
-    ),
-    LOGIN: InsInfo(((InsInfo.unpack_int, 1, "guid"),)),
-}
-
-
 def login_server(login_port: int, shutdown: threading.Event):
     db = DB()
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -442,14 +354,16 @@ def login_server(login_port: int, shutdown: threading.Event):
         except TimeoutError:
             continue
 
-        buf = client.recv(MAX_INSTRUCTION_LENGTH)
+        ins = client.recv(MAX_INSTRUCTION_LENGTH)
 
-        if not buf:
-            # Empty instruction ignored
+        if not ins:
+            # client logout
             client.close()
             continue
-        # TODO: check the format and extract the instruction
-        # TODO: on accept, single threaded validation, read instruction
+        opcode = ins[0]
+        fmt = instruction_formats[opcode]
+        # 1. extract the format
+        # 2. parse format to an
 
 
 # TODO: this template code is an asynchronous masterpiece, use for everything in this architecture
