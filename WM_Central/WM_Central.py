@@ -360,10 +360,16 @@ def login_server(login_port: int, shutdown: threading.Event):
             # client logout
             client.close()
             continue
-        opcode = ins[0]
-        fmt = instruction_formats[opcode]
-        # 1. extract the format
-        # 2. parse format to an
+        result: list[InsField] = unpack(ins)
+        # TODO: all of this is just a shit ton of abstractions
+        # that serve no purpose because there was no profiling.
+        # So I'm restarting the project the naive way, because
+        # again, I tried to optimize and abstract before having
+        # something running. I'm tired and I want to have some
+        # fucking shit working, then make it right and then make
+        # it fast. So I'm pushing this to another branch and
+        # not ever touching an abstraction again if I don't have
+        # running code first. Jesus...
 
 
 # TODO: this template code is an asynchronous masterpiece, use for everything in this architecture
